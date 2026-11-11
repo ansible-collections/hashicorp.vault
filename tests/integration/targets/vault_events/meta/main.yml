@@ -1,0 +1,3 @@
+---
+dependencies:
+  - setup_auth_token  # Existing role - provides vault_url, vault_token, etc.

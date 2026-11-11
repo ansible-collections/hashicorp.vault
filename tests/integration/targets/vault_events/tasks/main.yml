@@ -1,0 +1,36 @@
+---
+- name: Check if ansible-rulebook is available
+  ansible.builtin.command: ansible-rulebook --version
+  register: rulebook_check
+  failed_when: false
+  changed_when: false
+
+- name: Skip tests if ansible-rulebook not installed
+  when: rulebook_check.rc != 0
+  block:
+    - name: Display skip message
+      ansible.builtin.debug:
+        msg: "Skipping vault_events tests - ansible-rulebook not installed"
+
+    - name: End play
+      ansible.builtin.meta: end_play
+
+- name: Run vault_events integration tests
+  when: rulebook_check.rc == 0
+  block:
+    - name: Test basic connection and event reception
+      ansible.builtin.include_tasks:
+        file: test_connection.yml
+
+    - name: Test KV event type filtering
+      ansible.builtin.include_tasks:
+        file: test_kv_events.yml
+
+    - name: Test authentication methods
+      ansible.builtin.include_tasks:
+        file: test_auth_methods.yml
+
+  always:
+    - name: Cleanup all rulebook processes
+      ansible.builtin.include_tasks:
+        file: cleanup.yml

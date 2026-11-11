@@ -1,0 +1,64 @@
+---
+- name: Test basic vault_events connection to HCP Vault
+  block:
+    - name: Create test rulebook
+      ansible.builtin.template:
+        src: test_connection.yml.j2
+        dest: "{{ output_dir }}/test_connection.yml"
+        mode: preserve
+
+    - name: Start ansible-rulebook in background
+      ansible.builtin.shell: |
+        ansible-rulebook -i localhost, \
+          --rulebook {{ output_dir }}/test_connection.yml \
+          --verbose \
+          > {{ output_dir }}/rulebook.log 2>&1 &
+        echo $! > {{ output_dir }}/rulebook.pid
+      environment:
+        VAULT_ADDR: "{{ vault_url }}"
+        VAULT_TOKEN: "{{ vault_token_from_setup_auth_token }}"
+      async: 60
+      poll: 0
+
+    - name: Wait for rulebook to start listening
+      ansible.builtin.wait_for:
+        path: "{{ output_dir }}/rulebook.log"
+        search_regex: "Listening for Vault events"
+        timeout: 30
+
+    - name: Trigger a KV event to verify subscription
+      hashicorp.vault.kv2_secret:
+        url: "{{ vault_url }}"
+        token: "{{ vault_token_from_setup_auth_token }}"
+        namespace: "{{ vault_namespace }}"
+        engine_mount_point: "{{ secret_mount_path }}"
+        path: integration-test/vault-events/connection-test
+        data:
+          test_id: "{{ ansible_date_time.epoch }}"
+          triggered_by: "integration_test"
+
+    - name: Wait for event to be received
+      ansible.builtin.wait_for:
+        path: "{{ output_dir }}/rulebook.log"
+        search_regex: "EVENT_RECEIVED"
+        timeout: 30
+
+    - name: Read rulebook log for verification
+      ansible.builtin.slurp:
+        src: "{{ output_dir }}/rulebook.log"
+      register: rulebook_log
+
+    - name: Verify connection and event reception
+      ansible.builtin.assert:
+        that:
+          - "'Connected to Vault events' in rulebook_log.content | b64decode"
+          - "'Listening for Vault events' in rulebook_log.content | b64decode"
+          - "'EVENT_RECEIVED' in rulebook_log.content | b64decode"
+
+  always:
+    - name: Stop ansible-rulebook
+      ansible.builtin.shell: |
+        if [ -f {{ output_dir }}/rulebook.pid ]; then
+          kill $(cat {{ output_dir }}/rulebook.pid) 2>/dev/null || true
+        fi
+      changed_when: false

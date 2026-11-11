@@ -1,0 +1,11 @@
+---
+# Vault connection configuration inherited from setup_auth_token dependency:
+# - vault_url
+# - vault_namespace
+# - vault_token_from_setup_auth_token
+# - vault_approle_role_id
+# - vault_approle_secret_id
+
+# Test configuration
+secret_mount_path: "kv-integration-tests"
+integration_tests_approle: "approle-integration-tests"

@@ -1,0 +1,16 @@
+---
+- name: KV Events Test
+  hosts: localhost
+  sources:
+    - hashicorp.vault.vault_events:
+        url: "{{ vault_url }}"
+        token: "{{ vault_token_from_setup_auth_token }}"
+        namespace: "{{ vault_namespace }}"
+        event_types:
+          - "kv-v2/*"
+  rules:
+    - name: Log all KV events
+      condition: event.vault.event_type is match("kv-v2/.*")
+      action:
+        debug:
+          msg: "KV_EVENT: {% raw %}{{ event.vault.event_type }}{% endraw %}"
