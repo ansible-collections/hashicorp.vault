@@ -1,0 +1,17 @@
+---
+- name: AppRole Auth Test
+  hosts: localhost
+  sources:
+    - hashicorp.vault.vault_events:
+        url: "{{ vault_url }}"
+        role_id: "{{ vault_approle_role_id }}"
+        secret_id: "{{ vault_approle_secret_id }}"
+        vault_approle_path: "{{ integration_tests_approle }}"
+        namespace: "{{ vault_namespace }}"
+        event_types: ["*"]
+  rules:
+    - name: Log event with AppRole auth
+      condition: event.vault is defined
+      action:
+        debug:
+          msg: "APPROLE_EVENT_RECEIVED"

@@ -1,0 +1,16 @@
+---
+- name: Basic Connection Test
+  hosts: localhost
+  sources:
+    - hashicorp.vault.vault_events:
+        url: "{{ vault_url }}"
+        token: "{{ vault_token_from_setup_auth_token }}"
+        namespace: "{{ vault_namespace }}"
+        event_types:
+          - "*"
+  rules:
+    - name: Log first event
+      condition: event.vault is defined
+      action:
+        debug:
+          msg: "EVENT_RECEIVED"

@@ -1,0 +1,21 @@
+---
+- name: Kill any remaining ansible-rulebook processes
+  ansible.builtin.shell: |
+    pkill -f "ansible-rulebook.*{{ output_dir }}" || true
+  ignore_errors: true
+
+- name: Remove temporary rulebook files
+  ansible.builtin.file:
+    path: "{{ output_dir }}/{{ item }}"
+    state: absent
+  loop:
+    - test_connection.yml
+    - test_kv_events.yml
+    - test_approle.yml
+    - rulebook.log
+    - kv_events.log
+    - approle.log
+    - rulebook.pid
+    - kv_events.pid
+    - approle.pid
+  ignore_errors: true
