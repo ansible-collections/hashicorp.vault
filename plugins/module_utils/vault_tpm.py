@@ -134,13 +134,15 @@ class VaultTpm:
                 f"This module requires Vault Enterprise >= {min_version}. Found: {version or 'unknown'}."
             )
 
-    def register_tpm(self, name: str, ek_pem: str, metadata: Optional[Dict[str, str]] = None) -> dict:
+    def register_tpm(self, ek_pem: str, name: Optional[str] = None, metadata: Optional[Dict[str, str]] = None) -> dict:
         """
         Enroll a TPM identity via POST /identity/tpm.
 
+        The name is optional. If it is not given, Vault generates one, which can be read from the response.
+
         Args:
-            name (str): The name of the TPM identity.
             ek_pem (str): The endorsement key as a PEM public key.
+            name (str, optional): The name of the TPM identity.
             metadata (dict, optional): Metadata key-value pairs to store with the TPM.
 
         Returns:
@@ -152,11 +154,13 @@ class VaultTpm:
         if metadata is not None and not isinstance(metadata, dict):
             raise TypeError("metadata must be a dict")
 
-        body: Dict[str, Any] = {"name": name, "tpm_ek_public_key": ek_pem}
+        body: Dict[str, Any] = {"tpm_ek_public_key": ek_pem}
+        if name is not None:
+            body["name"] = name
         if metadata is not None:
             body["metadata"] = metadata
 
-        logger.debug("POST TPM identity %s", name)
+        logger.debug("POST TPM identity %s", name or "(unnamed)")
         return self._client._make_request("POST", "v1/identity/tpm", json=body)
 
     def read_tpm(self, name: str) -> Optional[dict]:

@@ -222,7 +222,7 @@ def test_register_tpm_success(tpm_client, authenticated_client, vault_config):
     response = _tpm_data(vault_config["tpm_name"])
     authenticated_client._make_request.return_value = response
 
-    result = tpm_client.register_tpm(vault_config["tpm_name"], RSA_PEM, {"env": "prod"})
+    result = tpm_client.register_tpm(RSA_PEM, name=vault_config["tpm_name"], metadata={"env": "prod"})
 
     authenticated_client._make_request.assert_called_once_with(
         "POST",
@@ -233,24 +233,52 @@ def test_register_tpm_success(tpm_client, authenticated_client, vault_config):
 
 
 def test_register_tpm_without_metadata(tpm_client, authenticated_client, vault_config):
-    tpm_client.register_tpm(vault_config["tpm_name"], RSA_PEM)
+    tpm_client.register_tpm(RSA_PEM, name=vault_config["tpm_name"])
 
     authenticated_client._make_request.assert_called_once_with(
         "POST", "v1/identity/tpm", json={"name": "host-1", "tpm_ek_public_key": RSA_PEM}
     )
 
 
+def test_register_tpm_without_name_lets_vault_generate_one(tpm_client, authenticated_client):
+    """Not everyone names their TPMs: the name is omitted from the body and Vault generates one."""
+    authenticated_client._make_request.return_value = _tpm_data("generated-name")
+
+    result = tpm_client.register_tpm(RSA_PEM)
+
+    authenticated_client._make_request.assert_called_once_with(
+        "POST", "v1/identity/tpm", json={"tpm_ek_public_key": RSA_PEM}
+    )
+    assert "name" not in authenticated_client._make_request.call_args.kwargs["json"]
+    assert result["data"]["name"] == "generated-name"
+
+
+def test_register_tpm_without_name_with_metadata(tpm_client, authenticated_client):
+    tpm_client.register_tpm(RSA_PEM, metadata={"env": "prod"})
+
+    authenticated_client._make_request.assert_called_once_with(
+        "POST", "v1/identity/tpm", json={"tpm_ek_public_key": RSA_PEM, "metadata": {"env": "prod"}}
+    )
+
+
+def test_register_tpm_empty_name_is_sent(tpm_client, authenticated_client):
+    """Only None means "no name". The caller decides what an empty string means, Vault treats it as unset."""
+    tpm_client.register_tpm(RSA_PEM, name="")
+
+    assert authenticated_client._make_request.call_args.kwargs["json"]["name"] == ""
+
+
 def test_register_tpm_sends_pem_unchanged(tpm_client, authenticated_client, vault_config):
     pem = RSA_PEM.rstrip("\n")
 
-    tpm_client.register_tpm(vault_config["tpm_name"], pem)
+    tpm_client.register_tpm(pem, name=vault_config["tpm_name"])
 
     assert authenticated_client._make_request.call_args.kwargs["json"]["tpm_ek_public_key"] == pem
 
 
 def test_register_tpm_metadata_type_error(tpm_client, authenticated_client, vault_config):
     with pytest.raises(TypeError, match="metadata must be a dict"):
-        tpm_client.register_tpm(vault_config["tpm_name"], RSA_PEM, "env=prod")
+        tpm_client.register_tpm(RSA_PEM, name=vault_config["tpm_name"], metadata="env=prod")
 
     authenticated_client._make_request.assert_not_called()
 
@@ -261,7 +289,7 @@ def test_register_tpm_error_propagates(tpm_client, authenticated_client, vault_c
     )
 
     with pytest.raises(VaultApiError):
-        tpm_client.register_tpm(vault_config["tpm_name"], RSA_PEM)
+        tpm_client.register_tpm(RSA_PEM, name=vault_config["tpm_name"])
 
 
 def test_register_tpm_not_found_propagates(tpm_client, authenticated_client, vault_config):
@@ -269,7 +297,7 @@ def test_register_tpm_not_found_propagates(tpm_client, authenticated_client, vau
     authenticated_client._make_request.side_effect = VaultSecretNotFoundError("not found", 404, [])
 
     with pytest.raises(VaultSecretNotFoundError):
-        tpm_client.register_tpm(vault_config["tpm_name"], RSA_PEM)
+        tpm_client.register_tpm(RSA_PEM, name=vault_config["tpm_name"])
 
 
 # read_tpm / read_tpm_by_id
