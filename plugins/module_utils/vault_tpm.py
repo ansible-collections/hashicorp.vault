@@ -12,7 +12,7 @@ import binascii
 import hashlib
 import logging
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ansible_collections.hashicorp.vault.plugins.module_utils.vault_exceptions import (
     VaultApiError,
@@ -92,9 +92,10 @@ class VaultTpm:
     """
     Handles interactions with the Vault Enterprise TPM identity HTTP API (/identity/tpm, /identity/tpmgroup).
 
-    Used by the TPM identity Ansible modules to enroll, read, update and delete TPM identities and to add
-    them to TPM groups. Errors are not handled here: they propagate to the caller, except that the read
-    methods return None when the record does not exist.
+    Used by the TPM identity Ansible modules to enroll, read, update and delete TPM identities and to manage TPM
+    groups. TPMs are updated and deleted by ID, because the name can be changed and the ID cannot. The group
+    methods mirror the Vault API and send exactly what they are given. Errors are not handled here: they
+    propagate to the caller, except that the read methods return None when the record does not exist.
     """
 
     def __init__(self, client):
@@ -183,15 +184,22 @@ class VaultTpm:
         """
         return self._read(f"v1/identity/tpm/id/{tpm_id}")
 
-    def update_tpm(self, name: str, disabled: Optional[bool] = None, metadata: Optional[Dict[str, str]] = None) -> dict:
+    def update_tpm(
+        self,
+        tpm_id: str,
+        name: Optional[str] = None,
+        disabled: Optional[bool] = None,
+        metadata: Optional[Dict[str, str]] = None,
+    ) -> dict:
         """
-        Update a TPM identity by name via POST /identity/tpm/name/:name.
+        Update a TPM identity by ID via POST /identity/tpm/id/:id.
 
-        Only the fields that are not None are sent. The endorsement key is never sent because Vault does not
-        allow it to be changed.
+        The ID is used because the name can be changed and the ID cannot. Only the fields that are not None are
+        sent. The endorsement key is never sent because Vault does not allow it to be changed.
 
         Args:
-            name (str): The name of the TPM identity.
+            tpm_id (str): The TPM ID, e.g. ``"sha256-<hex>"``.
+            name (str, optional): A new name for the TPM. Vault rejects a name that another TPM uses.
             disabled (bool, optional): Whether the TPM is disabled.
             metadata (dict, optional): Metadata key-value pairs. Vault replaces the stored metadata.
 
@@ -205,56 +213,136 @@ class VaultTpm:
             raise TypeError("metadata must be a dict")
 
         body: Dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
         if disabled is not None:
             body["disabled"] = disabled
         if metadata is not None:
             body["metadata"] = metadata
 
-        logger.debug("POST update TPM identity %s", name)
-        return self._client._make_request("POST", f"v1/identity/tpm/name/{name}", json=body)
+        logger.debug("POST update TPM identity %s", tpm_id)
+        return self._client._make_request("POST", f"v1/identity/tpm/id/{tpm_id}", json=body)
 
-    def delete_tpm(self, name: str) -> None:
+    def delete_tpm(self, tpm_id: str) -> None:
         """
-        Delete a TPM identity by name via DELETE /identity/tpm/name/:name.
+        Delete a TPM identity by ID via DELETE /identity/tpm/id/:id.
 
-        Vault also removes the TPM from every TPM group, and succeeds if the TPM does not exist.
+        The ID is used so that the result is unambiguous: the TPM with this ID is gone afterwards, even if it was
+        renamed. Vault also removes the TPM from every TPM group, and succeeds if the TPM does not exist.
 
         Args:
-            name (str): The name of the TPM identity.
+            tpm_id (str): The TPM ID, e.g. ``"sha256-<hex>"``.
 
         Returns:
             None
         """
-        self._client._make_request("DELETE", f"v1/identity/tpm/name/{name}")
+        self._client._make_request("DELETE", f"v1/identity/tpm/id/{tpm_id}")
 
-    def add_tpm_to_group(self, group_name: str, tpm_id: str) -> bool:
+    def create_tpm_group(
+        self,
+        name: str,
+        metadata: Optional[Dict[str, str]] = None,
+        member_tpm_ids: Optional[List[str]] = None,
+    ) -> dict:
         """
-        Add a TPM to a TPM group, keeping the existing members.
+        Create a TPM group via POST /identity/tpmgroup.
 
-        Vault replaces ``member_tpm_ids`` on every write, so the current list is read first and posted back in
-        full with the new ID appended. Nothing is written if the TPM is already a member. Two hosts adding
-        themselves to the same group at the same time can overwrite each other.
+        If a group with this name already exists, Vault updates it instead.
 
         Args:
-            group_name (str): The name of the TPM group.
-            tpm_id (str): The TPM ID to add.
+            name (str): The name of the TPM group.
+            metadata (dict, optional): Metadata key-value pairs to store with the group.
+            member_tpm_ids (list, optional): TPM IDs that are members of the group.
 
         Returns:
-            bool: True if the group was updated, False if the TPM was already a member.
+            dict: The JSON response from Vault, with the group ``id`` and ``name`` under ``data``.
 
         Raises:
-            VaultSecretNotFoundError: If the group does not exist.
+            TypeError: If metadata is not a dict or member_tpm_ids is not a list.
         """
-        path = f"v1/identity/tpmgroup/name/{group_name}"
-        response = self._client._make_request("GET", path)
-        members = list((response.get("data") or {}).get("member_tpm_ids") or [])
-        if tpm_id in members:
-            return False
+        self._check_group_args(metadata, member_tpm_ids)
 
-        members.append(tpm_id)
-        logger.debug("POST TPM group %s", group_name)
-        self._client._make_request("POST", path, json={"member_tpm_ids": members})
-        return True
+        body: Dict[str, Any] = {"name": name}
+        if metadata is not None:
+            body["metadata"] = metadata
+        if member_tpm_ids is not None:
+            body["member_tpm_ids"] = member_tpm_ids
+
+        logger.debug("POST TPM group %s", name)
+        return self._client._make_request("POST", "v1/identity/tpmgroup", json=body)
+
+    def read_tpm_group(self, name: str) -> Optional[dict]:
+        """
+        Read a TPM group by name via GET /identity/tpmgroup/name/:name.
+
+        Args:
+            name (str): The name of the TPM group.
+
+        Returns:
+            dict: The group record (``id``, ``name``, ``metadata``, ``member_tpm_ids``), or None if it does
+            not exist.
+        """
+        return self._read(f"v1/identity/tpmgroup/name/{name}")
+
+    def read_tpm_group_by_id(self, group_id: str) -> Optional[dict]:
+        """
+        Read a TPM group by ID via GET /identity/tpmgroup/id/:id.
+
+        Args:
+            group_id (str): The ID of the TPM group.
+
+        Returns:
+            dict: The group record, or None if it does not exist.
+        """
+        return self._read(f"v1/identity/tpmgroup/id/{group_id}")
+
+    def update_tpm_group(
+        self,
+        group_id: str,
+        name: Optional[str] = None,
+        metadata: Optional[Dict[str, str]] = None,
+        member_tpm_ids: Optional[List[str]] = None,
+    ) -> dict:
+        """
+        Update a TPM group by ID via POST /identity/tpmgroup/id/:id.
+
+        Only the fields that are not None are sent. When ``member_tpm_ids`` is given, Vault replaces the whole
+        member list with it, so the caller is responsible for including the existing members.
+
+        Args:
+            group_id (str): The ID of the TPM group.
+            name (str, optional): A new name for the group.
+            metadata (dict, optional): Metadata key-value pairs. Vault replaces the stored metadata.
+            member_tpm_ids (list, optional): The complete list of member TPM IDs.
+
+        Returns:
+            dict: The JSON response from Vault, with the group ``id`` and ``name`` under ``data``.
+
+        Raises:
+            TypeError: If metadata is not a dict or member_tpm_ids is not a list.
+        """
+        self._check_group_args(metadata, member_tpm_ids)
+
+        body: Dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
+        if metadata is not None:
+            body["metadata"] = metadata
+        if member_tpm_ids is not None:
+            body["member_tpm_ids"] = member_tpm_ids
+
+        logger.debug("POST update TPM group %s", group_id)
+        return self._client._make_request("POST", f"v1/identity/tpmgroup/id/{group_id}", json=body)
+
+    @staticmethod
+    def _check_group_args(metadata: Optional[Dict[str, str]], member_tpm_ids: Optional[List[str]]) -> None:
+        """
+        Validate the argument types shared by the TPM group write methods.
+        """
+        if metadata is not None and not isinstance(metadata, dict):
+            raise TypeError("metadata must be a dict")
+        if member_tpm_ids is not None and not isinstance(member_tpm_ids, list):
+            raise TypeError("member_tpm_ids must be a list")
 
     def _read(self, path: str) -> Optional[dict]:
         """

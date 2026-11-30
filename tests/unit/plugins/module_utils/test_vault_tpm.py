@@ -337,119 +337,218 @@ def test_read_tpm_by_id_api_error_propagates(tpm_client, authenticated_client):
 @pytest.mark.parametrize(
     "kwargs, body",
     [
+        ({"name": "host-2"}, {"name": "host-2"}),
         ({"disabled": True}, {"disabled": True}),
         ({"disabled": False}, {"disabled": False}),
         ({"metadata": {"env": "dev"}}, {"metadata": {"env": "dev"}}),
         ({"metadata": {}}, {"metadata": {}}),
-        ({"disabled": True, "metadata": {"env": "dev"}}, {"disabled": True, "metadata": {"env": "dev"}}),
+        (
+            {"name": "host-2", "disabled": True, "metadata": {"env": "dev"}},
+            {"name": "host-2", "disabled": True, "metadata": {"env": "dev"}},
+        ),
         ({}, {}),
     ],
 )
-def test_update_tpm_sends_only_given_fields(tpm_client, authenticated_client, vault_config, kwargs, body):
+def test_update_tpm_sends_only_given_fields(tpm_client, authenticated_client, kwargs, body):
     authenticated_client._make_request.return_value = {}
 
-    tpm_client.update_tpm(vault_config["tpm_name"], **kwargs)
+    tpm_client.update_tpm(RSA_ID, **kwargs)
 
-    authenticated_client._make_request.assert_called_once_with("POST", "v1/identity/tpm/name/host-1", json=body)
+    authenticated_client._make_request.assert_called_once_with("POST", f"v1/identity/tpm/id/{RSA_ID}", json=body)
     assert "tpm_ek_public_key" not in authenticated_client._make_request.call_args.kwargs["json"]
 
 
-def test_update_tpm_metadata_type_error(tpm_client, authenticated_client, vault_config):
+def test_update_tpm_uses_id_path_not_name_path(tpm_client, authenticated_client):
+    """The name is mutable and the ID is not, so the update must address the record by ID."""
+    tpm_client.update_tpm(RSA_ID, name="renamed")
+
+    path = authenticated_client._make_request.call_args.args[1]
+    assert path == f"v1/identity/tpm/id/{RSA_ID}"
+    assert "/name/" not in path
+
+
+def test_update_tpm_metadata_type_error(tpm_client, authenticated_client):
     with pytest.raises(TypeError, match="metadata must be a dict"):
-        tpm_client.update_tpm(vault_config["tpm_name"], metadata=["a"])
+        tpm_client.update_tpm(RSA_ID, metadata=["a"])
 
     authenticated_client._make_request.assert_not_called()
 
 
-def test_update_tpm_error_propagates(tpm_client, authenticated_client, vault_config):
+def test_update_tpm_error_propagates(tpm_client, authenticated_client):
     authenticated_client._make_request.side_effect = VaultPermissionError("permission denied")
 
     with pytest.raises(VaultPermissionError):
-        tpm_client.update_tpm(vault_config["tpm_name"], disabled=True)
+        tpm_client.update_tpm(RSA_ID, disabled=True)
+
+
+def test_update_tpm_name_in_use_propagates(tpm_client, authenticated_client):
+    authenticated_client._make_request.side_effect = VaultApiError(
+        "API request failed", 400, ['tpm name "host-2" is already in use']
+    )
+
+    with pytest.raises(VaultApiError):
+        tpm_client.update_tpm(RSA_ID, name="host-2")
 
 
 # delete_tpm
 
 
-def test_delete_tpm_success(tpm_client, authenticated_client, vault_config):
+def test_delete_tpm_success(tpm_client, authenticated_client):
     authenticated_client._make_request.return_value = {}
 
-    assert tpm_client.delete_tpm(vault_config["tpm_name"]) is None
+    assert tpm_client.delete_tpm(RSA_ID) is None
 
-    authenticated_client._make_request.assert_called_once_with("DELETE", "v1/identity/tpm/name/host-1")
+    authenticated_client._make_request.assert_called_once_with("DELETE", f"v1/identity/tpm/id/{RSA_ID}")
 
 
-def test_delete_tpm_error_propagates(tpm_client, authenticated_client, vault_config):
+def test_delete_tpm_error_propagates(tpm_client, authenticated_client):
     authenticated_client._make_request.side_effect = VaultPermissionError("permission denied")
 
     with pytest.raises(VaultPermissionError):
-        tpm_client.delete_tpm(vault_config["tpm_name"])
+        tpm_client.delete_tpm(RSA_ID)
 
 
-# add_tpm_to_group
+# TPM groups
 
 
-def _group_data(members):
-    return {"data": {"id": "grp-1", "name": "web-hosts", "metadata": {}, "member_tpm_ids": members}}
+def _group_data(members, name="web-hosts"):
+    return {"data": {"id": "grp-1", "name": name, "metadata": {}, "member_tpm_ids": members}}
 
 
-def test_add_tpm_to_group_appends_and_keeps_existing_members(tpm_client, authenticated_client, vault_config):
-    authenticated_client._make_request.side_effect = [_group_data(["sha256-aaa", "sha256-bbb"]), {}]
+@pytest.mark.parametrize(
+    "kwargs, body",
+    [
+        ({}, {"name": "web-hosts"}),
+        ({"metadata": {"env": "prod"}}, {"name": "web-hosts", "metadata": {"env": "prod"}}),
+        ({"member_tpm_ids": [RSA_ID]}, {"name": "web-hosts", "member_tpm_ids": [RSA_ID]}),
+        ({"member_tpm_ids": []}, {"name": "web-hosts", "member_tpm_ids": []}),
+        (
+            {"metadata": {"env": "prod"}, "member_tpm_ids": [RSA_ID, EC_ID]},
+            {"name": "web-hosts", "metadata": {"env": "prod"}, "member_tpm_ids": [RSA_ID, EC_ID]},
+        ),
+    ],
+)
+def test_create_tpm_group_sends_only_given_fields(tpm_client, authenticated_client, vault_config, kwargs, body):
+    authenticated_client._make_request.return_value = {"data": {"id": "grp-1", "name": "web-hosts"}}
 
-    result = tpm_client.add_tpm_to_group(vault_config["group_name"], RSA_ID)
+    result = tpm_client.create_tpm_group(vault_config["group_name"], **kwargs)
 
-    assert result is True
-    path = "v1/identity/tpmgroup/name/web-hosts"
-    assert authenticated_client._make_request.call_args_list[0] == (("GET", path),)
-    assert authenticated_client._make_request.call_args_list[1] == (
-        ("POST", path),
-        {"json": {"member_tpm_ids": ["sha256-aaa", "sha256-bbb", RSA_ID]}},
-    )
-
-
-def test_add_tpm_to_group_already_member_makes_no_write(tpm_client, authenticated_client, vault_config):
-    authenticated_client._make_request.return_value = _group_data(["sha256-aaa", RSA_ID])
-
-    result = tpm_client.add_tpm_to_group(vault_config["group_name"], RSA_ID)
-
-    assert result is False
-    authenticated_client._make_request.assert_called_once_with("GET", "v1/identity/tpmgroup/name/web-hosts")
-
-
-def test_add_tpm_to_group_empty_group(tpm_client, authenticated_client, vault_config):
-    authenticated_client._make_request.side_effect = [{"data": {"member_tpm_ids": None}}, {}]
-
-    assert tpm_client.add_tpm_to_group(vault_config["group_name"], RSA_ID) is True
-
-    assert authenticated_client._make_request.call_args_list[1].kwargs["json"] == {"member_tpm_ids": [RSA_ID]}
+    authenticated_client._make_request.assert_called_once_with("POST", "v1/identity/tpmgroup", json=body)
+    assert result == {"data": {"id": "grp-1", "name": "web-hosts"}}
 
 
-def test_add_tpm_to_group_missing_group_propagates(tpm_client, authenticated_client, vault_config):
-    authenticated_client._make_request.side_effect = VaultSecretNotFoundError("not found", 404, [])
+def test_create_tpm_group_type_errors(tpm_client, authenticated_client, vault_config):
+    with pytest.raises(TypeError, match="metadata must be a dict"):
+        tpm_client.create_tpm_group(vault_config["group_name"], metadata="env=prod")
+    with pytest.raises(TypeError, match="member_tpm_ids must be a list"):
+        tpm_client.create_tpm_group(vault_config["group_name"], member_tpm_ids=RSA_ID)
 
-    with pytest.raises(VaultSecretNotFoundError):
-        tpm_client.add_tpm_to_group(vault_config["group_name"], RSA_ID)
-
-    authenticated_client._make_request.assert_called_once()
+    authenticated_client._make_request.assert_not_called()
 
 
-def test_add_tpm_to_group_post_error_propagates(tpm_client, authenticated_client, vault_config):
-    authenticated_client._make_request.side_effect = [
-        _group_data([]),
-        VaultApiError("TPM ID not found", 400, ["TPM ID sha256-x not found"]),
-    ]
+def test_create_tpm_group_unknown_member_propagates(tpm_client, authenticated_client, vault_config):
+    authenticated_client._make_request.side_effect = VaultApiError("API request failed", 400, ["TPM ID x not found"])
 
     with pytest.raises(VaultApiError):
-        tpm_client.add_tpm_to_group(vault_config["group_name"], RSA_ID)
+        tpm_client.create_tpm_group(vault_config["group_name"], member_tpm_ids=["sha256-x"])
 
 
-def test_add_tpm_to_group_does_not_mutate_response(tpm_client, authenticated_client, vault_config):
-    response = _group_data(["sha256-aaa"])
-    authenticated_client._make_request.side_effect = [response, {}]
+def test_read_tpm_group_success(tpm_client, authenticated_client, vault_config):
+    authenticated_client._make_request.return_value = _group_data([RSA_ID])
 
-    tpm_client.add_tpm_to_group(vault_config["group_name"], RSA_ID)
+    result = tpm_client.read_tpm_group(vault_config["group_name"])
 
-    assert response["data"]["member_tpm_ids"] == ["sha256-aaa"]
+    authenticated_client._make_request.assert_called_once_with("GET", "v1/identity/tpmgroup/name/web-hosts")
+    assert result == {"id": "grp-1", "name": "web-hosts", "metadata": {}, "member_tpm_ids": [RSA_ID]}
+
+
+def test_read_tpm_group_not_found_returns_none(tpm_client, authenticated_client, vault_config):
+    authenticated_client._make_request.side_effect = VaultSecretNotFoundError("not found", 404, [])
+
+    assert tpm_client.read_tpm_group(vault_config["group_name"]) is None
+
+
+def test_read_tpm_group_permission_error_propagates(tpm_client, authenticated_client, vault_config):
+    authenticated_client._make_request.side_effect = VaultPermissionError("permission denied", 403, [])
+
+    with pytest.raises(VaultPermissionError):
+        tpm_client.read_tpm_group(vault_config["group_name"])
+
+
+def test_read_tpm_group_by_id_success(tpm_client, authenticated_client):
+    authenticated_client._make_request.return_value = _group_data([])
+
+    result = tpm_client.read_tpm_group_by_id("grp-1")
+
+    authenticated_client._make_request.assert_called_once_with("GET", "v1/identity/tpmgroup/id/grp-1")
+    assert result["id"] == "grp-1"
+
+
+def test_read_tpm_group_by_id_not_found_returns_none(tpm_client, authenticated_client):
+    authenticated_client._make_request.side_effect = VaultSecretNotFoundError("not found", 404, [])
+
+    assert tpm_client.read_tpm_group_by_id("grp-1") is None
+
+
+@pytest.mark.parametrize(
+    "kwargs, body",
+    [
+        ({"name": "db-hosts"}, {"name": "db-hosts"}),
+        ({"metadata": {"env": "dev"}}, {"metadata": {"env": "dev"}}),
+        ({"member_tpm_ids": [RSA_ID, EC_ID]}, {"member_tpm_ids": [RSA_ID, EC_ID]}),
+        ({"member_tpm_ids": []}, {"member_tpm_ids": []}),
+        (
+            {"name": "db-hosts", "metadata": {}, "member_tpm_ids": [RSA_ID]},
+            {"name": "db-hosts", "metadata": {}, "member_tpm_ids": [RSA_ID]},
+        ),
+        ({}, {}),
+    ],
+)
+def test_update_tpm_group_sends_only_given_fields(tpm_client, authenticated_client, kwargs, body):
+    authenticated_client._make_request.return_value = {"data": {"id": "grp-1", "name": "web-hosts"}}
+
+    tpm_client.update_tpm_group("grp-1", **kwargs)
+
+    authenticated_client._make_request.assert_called_once_with("POST", "v1/identity/tpmgroup/id/grp-1", json=body)
+
+
+def test_update_tpm_group_makes_a_single_request(tpm_client, authenticated_client):
+    """The method mirrors Vault: no read-modify-write, so two callers cannot race inside the method."""
+    tpm_client.update_tpm_group("grp-1", member_tpm_ids=[RSA_ID])
+
+    assert authenticated_client._make_request.call_count == 1
+    assert authenticated_client._make_request.call_args.args[0] == "POST"
+
+
+def test_update_tpm_group_sends_member_list_unchanged(tpm_client, authenticated_client):
+    members = [EC_ID, RSA_ID, EC_ID]
+
+    tpm_client.update_tpm_group("grp-1", member_tpm_ids=members)
+
+    assert authenticated_client._make_request.call_args.kwargs["json"]["member_tpm_ids"] == [EC_ID, RSA_ID, EC_ID]
+
+
+def test_update_tpm_group_type_errors(tpm_client, authenticated_client):
+    with pytest.raises(TypeError, match="metadata must be a dict"):
+        tpm_client.update_tpm_group("grp-1", metadata=["a"])
+    with pytest.raises(TypeError, match="member_tpm_ids must be a list"):
+        tpm_client.update_tpm_group("grp-1", member_tpm_ids=(RSA_ID,))
+
+    authenticated_client._make_request.assert_not_called()
+
+
+def test_update_tpm_group_missing_group_propagates(tpm_client, authenticated_client):
+    authenticated_client._make_request.side_effect = VaultApiError(
+        "API request failed", 400, ["TPMGroup not found for given ID"]
+    )
+
+    with pytest.raises(VaultApiError):
+        tpm_client.update_tpm_group("grp-1", member_tpm_ids=[RSA_ID])
+
+
+def test_add_tpm_to_group_removed():
+    """The read-modify-write helper was removed because it races with other writers."""
+    assert not hasattr(VaultTpm, "add_tpm_to_group")
 
 
 # VaultClient registration
