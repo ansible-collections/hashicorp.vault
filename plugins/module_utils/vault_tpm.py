@@ -8,7 +8,6 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import base64
-import binascii
 import hashlib
 import logging
 import re
@@ -51,6 +50,20 @@ def _parse_version(version: str) -> Tuple[int, int, int]:
     return tuple(int(part) for part in match.groups())
 
 
+def _check_metadata(metadata: Optional[Dict[str, str]]) -> None:
+    """
+    Check that metadata, when given, is a dict.
+
+    Args:
+        metadata (dict, optional): The metadata to check.
+
+    Raises:
+        TypeError: If metadata is not None and not a dict.
+    """
+    if metadata is not None and not isinstance(metadata, dict):
+        raise TypeError("metadata must be a dict")
+
+
 def compute_tpm_id(ek_pem: str) -> str:
     """
     Compute the Vault TPM ID for an endorsement key given as a PEM public key.
@@ -80,7 +93,7 @@ def compute_tpm_id(ek_pem: str) -> str:
     body = re.sub(r"\s+", "", match.group("body"))
     try:
         der = base64.b64decode(body, validate=True)
-    except (binascii.Error, ValueError) as e:
+    except ValueError as e:
         raise ValueError(f"ek_pem contains invalid base64 data: {e}") from e
     if not der:
         raise ValueError("ek_pem contains no key data")
@@ -151,8 +164,7 @@ class VaultTpm:
         Raises:
             TypeError: If metadata is not a dict.
         """
-        if metadata is not None and not isinstance(metadata, dict):
-            raise TypeError("metadata must be a dict")
+        _check_metadata(metadata)
 
         body: Dict[str, Any] = {"tpm_ek_public_key": ek_pem}
         if name is not None:
@@ -213,8 +225,7 @@ class VaultTpm:
         Raises:
             TypeError: If metadata is not a dict.
         """
-        if metadata is not None and not isinstance(metadata, dict):
-            raise TypeError("metadata must be a dict")
+        _check_metadata(metadata)
 
         body: Dict[str, Any] = {}
         if name is not None:
@@ -343,8 +354,7 @@ class VaultTpm:
         """
         Validate the argument types shared by the TPM group write methods.
         """
-        if metadata is not None and not isinstance(metadata, dict):
-            raise TypeError("metadata must be a dict")
+        _check_metadata(metadata)
         if member_tpm_ids is not None and not isinstance(member_tpm_ids, list):
             raise TypeError("member_tpm_ids must be a list")
 
