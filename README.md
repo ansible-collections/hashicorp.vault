@@ -252,16 +252,17 @@ pytest tests/unit/
 Integration tests require a Vault instance.
 
 Copy the integration config template and fill in your Vault details:
+
 ```bash
 cp tests/integration/integration_config.yml.template tests/integration/integration_config.yml
 ```
 
 Add your Vault details:
 ```yaml
-vault_url_from_int_config: "<VAULT_URL_HERE>"
-vault_namespace_from_int_config: "<VAULT_NAMESPACE_HERE>" # example: admin/hashicorp-vault-integration-tests
-vault_approle_role_id_from_int_config: "<VAULT_APPROLE_ROLE_ID_HERE>"
-vault_approle_secret_id_from_int_config: "<VAULT_APPROLE_SECRET_ID_HERE>"
+vault_url: "<VAULT_URL_HERE>"
+vault_namespace: "<VAULT_NAMESPACE_HERE>" # example: admin/hashicorp-vault-integration-tests
+vault_approle_role_id: "<VAULT_APPROLE_ROLE_ID_HERE>"
+vault_approle_secret_id: "<VAULT_APPROLE_SECRET_ID_HERE>"
 ```
 
 Run the tests:
