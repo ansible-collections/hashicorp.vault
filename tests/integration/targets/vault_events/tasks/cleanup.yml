@@ -1,7 +1,7 @@
 ---
 - name: Kill any remaining ansible-rulebook processes
   ansible.builtin.shell: |
-    pkill -f "ansible-rulebook.*{{ output_dir }}" || true
+    pkill -f "[a]nsible-rulebook.*{{ output_dir }}" || true
   ignore_errors: true
 
 - name: Remove temporary rulebook files
