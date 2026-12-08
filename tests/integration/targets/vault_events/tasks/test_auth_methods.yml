@@ -31,12 +31,9 @@
 
     - name: Trigger event with AppRole authenticated session
       hashicorp.vault.kv2_secret:
-        url: "{{ vault_url }}"
         auth_method: approle
         role_id: "{{ vault_approle_role_id }}"
         secret_id: "{{ vault_approle_secret_id }}"
-        namespace: "{{ vault_namespace }}"
-        engine_mount_point: "{{ secret_mount_path }}"
         vault_approle_path: "{{ integration_tests_approle }}"
         path: integration-test/vault-events/approle-test
         data:

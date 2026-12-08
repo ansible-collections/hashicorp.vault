@@ -28,10 +28,6 @@
 
     - name: Trigger a KV event to verify subscription
       hashicorp.vault.kv2_secret:
-        url: "{{ vault_url }}"
-        token: "{{ vault_token_from_setup_auth_token }}"
-        namespace: "{{ vault_namespace }}"
-        engine_mount_point: "{{ secret_mount_path }}"
         path: integration-test/vault-events/connection-test
         data:
           test_id: "{{ ansible_date_time.epoch }}"

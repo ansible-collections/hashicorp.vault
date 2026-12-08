@@ -16,7 +16,13 @@
       ansible.builtin.meta: end_play
 
 - name: Run vault_events integration tests
-  when: rulebook_check.rc == 0
+  module_defaults:
+    group/hashicorp.vault.vault:
+      url: "{{ vault_url }}"
+      namespace: "{{ vault_namespace }}"
+      auth_method: "token"
+      token: "{{ vault_token_from_setup_auth_token }}"
+      engine_mount_point: "{{ secret_mount_path }}"
   block:
     - name: Test basic connection and event reception
       ansible.builtin.include_tasks:
