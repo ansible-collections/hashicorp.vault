@@ -25,7 +25,7 @@
 
     - name: Trigger KV write event
       hashicorp.vault.kv2_secret:
-        path: integration-test/vault-events/kv-test
+        path: "integration-test/vault-events/kv-test-{{ vault_resource_suffix }}"
         data:
           operation: "write"
           timestamp: "{{ ansible_date_time.iso8601 }}"
