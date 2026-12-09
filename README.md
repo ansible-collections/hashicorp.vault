@@ -293,7 +293,7 @@ The `vault_events` target requires `ansible-rulebook` as well as runtime depende
 1. Run the EDA integration tests.
 
    ```bash
-   ansible-test integration vault_events
+   ansible-test integration --allow-unsupported vault_events
    ```
 
 > The `vault_events` target checks for `ansible-rulebook` and skips if rulebook is not installed.
