@@ -35,7 +35,7 @@
         role_id: "{{ vault_approle_role_id }}"
         secret_id: "{{ vault_approle_secret_id }}"
         vault_approle_path: "{{ integration_tests_approle }}"
-        path: integration-test/vault-events/approle-test
+        path: "integration-test/vault-events/approle-test-{{ vault_resource_suffix }}"
         data:
           auth_type: "approle"
           timestamp: "{{ ansible_date_time.epoch }}"
