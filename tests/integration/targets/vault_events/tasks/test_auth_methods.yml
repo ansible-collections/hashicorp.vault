@@ -56,3 +56,9 @@
     - name: Cleanup AppRole test
       ansible.builtin.shell: kill $(cat {{ output_dir }}/approle.pid) 2>/dev/null || true
       changed_when: false
+
+    - name: Remove AppRole test secret
+      hashicorp.vault.kv2_secret:
+        path: integration-test/vault-events/approle-test
+        state: absent
+      ignore_errors: true
