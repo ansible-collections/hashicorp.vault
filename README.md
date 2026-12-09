@@ -252,22 +252,52 @@ pytest tests/unit/
 Integration tests require a Vault instance.
 
 Copy the integration config template and fill in your Vault details:
+
 ```bash
 cp tests/integration/integration_config.yml.template tests/integration/integration_config.yml
 ```
 
 Add your Vault details:
 ```yaml
-vault_url_from_int_config: "<VAULT_URL_HERE>"
-vault_namespace_from_int_config: "<VAULT_NAMESPACE_HERE>" # example: admin/hashicorp-vault-integration-tests
-vault_approle_role_id_from_int_config: "<VAULT_APPROLE_ROLE_ID_HERE>"
-vault_approle_secret_id_from_int_config: "<VAULT_APPROLE_SECRET_ID_HERE>"
+vault_url: "<VAULT_URL_HERE>"
+vault_namespace: "<VAULT_NAMESPACE_HERE>" # example: admin/hashicorp-vault-integration-tests
+vault_approle_role_id: "<VAULT_APPROLE_ROLE_ID_HERE>"
+vault_approle_secret_id: "<VAULT_APPROLE_SECRET_ID_HERE>"
 ```
 
 Run the tests:
 ```bash
 ansible-test integration <target>
 ```
+
+**EDA Event Source Integration Tests:**
+
+The `vault_events` event source plugin has an integration test target at `tests/integration/targets/vault_events/`.
+The `vault_events` target is not run automatically in CI.
+Run it manually when working on `vault_events`.
+
+The `vault_events` target requires `ansible-rulebook` as well as runtime dependencies `websockets` and `aiohttp`.
+
+1. Install `ansible-rulebook`.
+
+   ```bash
+   pip install ansible-rulebook
+   ```
+
+1. Install other dependencies as follows:
+
+   ```bash
+   pip install -r extensions/eda/requirements.txt
+   ```
+
+1. Run the EDA integration tests.
+
+   ```bash
+   ansible-test integration --allow-unsupported vault_events
+   ```
+
+> The `vault_events` target checks for `ansible-rulebook` and skips if rulebook is not installed.
+> Running `ansible-test integration` (all targets) without these dependencies present is safe.
 
 **Using a Local Vault Instance:**
 

@@ -1,0 +1,64 @@
+---
+- name: Test vault_events with AppRole authentication
+  block:
+    - name: Create rulebook with AppRole auth
+      ansible.builtin.template:
+        src: test_approle.yml.j2
+        dest: "{{ output_dir }}/test_approle.yml"
+        mode: preserve
+
+    - name: Start rulebook with AppRole authentication
+      ansible.builtin.shell: |
+        ansible-rulebook -i localhost, \
+          --rulebook {{ output_dir }}/test_approle.yml \
+          --verbose \
+          > {{ output_dir }}/approle.log 2>&1 &
+        echo $! > {{ output_dir }}/approle.pid
+      async: 60
+      poll: 0
+
+    - name: Wait for AppRole authentication to complete
+      ansible.builtin.wait_for:
+        path: "{{ output_dir }}/approle.log"
+        search_regex: "AppRole authentication successful"
+        timeout: 30
+
+    - name: Wait for listener with AppRole
+      ansible.builtin.wait_for:
+        path: "{{ output_dir }}/approle.log"
+        search_regex: "Listening for Vault events"
+        timeout: 30
+
+    - name: Trigger event with AppRole authenticated session
+      hashicorp.vault.kv2_secret:
+        auth_method: approle
+        role_id: "{{ vault_approle_role_id }}"
+        secret_id: "{{ vault_approle_secret_id }}"
+        vault_approle_path: "{{ integration_tests_approle }}"
+        path: "integration-test/vault-events/approle-test-{{ vault_resource_suffix }}"
+        data:
+          auth_type: "approle"
+          timestamp: "{{ ansible_date_time.epoch }}"
+
+    - name: Wait for event via AppRole session
+      ansible.builtin.wait_for:
+        path: "{{ output_dir }}/approle.log"
+        search_regex: "APPROLE_EVENT_RECEIVED"
+        timeout: 30
+
+    - name: Verify AppRole authentication worked
+      ansible.builtin.assert:
+        that:
+          - "'AppRole authentication successful' in lookup('file', output_dir + '/approle.log')"
+          - "'APPROLE_EVENT_RECEIVED' in lookup('file', output_dir + '/approle.log')"
+
+  always:
+    - name: Cleanup AppRole test
+      ansible.builtin.shell: kill $(cat {{ output_dir }}/approle.pid) 2>/dev/null || true
+      changed_when: false
+
+    - name: Remove AppRole test secret
+      hashicorp.vault.kv2_secret:
+        path: "integration-test/vault-events/approle-test-{{ vault_resource_suffix }}"
+        state: absent
+      ignore_errors: true
