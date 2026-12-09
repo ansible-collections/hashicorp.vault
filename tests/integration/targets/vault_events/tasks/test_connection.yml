@@ -58,3 +58,9 @@
           kill $(cat {{ output_dir }}/rulebook.pid) 2>/dev/null || true
         fi
       changed_when: false
+
+    - name: Remove connection test secret
+      hashicorp.vault.kv2_secret:
+        path: integration-test/vault-events/connection-test
+        state: absent
+      ignore_errors: true
