@@ -59,6 +59,6 @@
 
     - name: Remove AppRole test secret
       hashicorp.vault.kv2_secret:
-        path: integration-test/vault-events/approle-test
+        path: "integration-test/vault-events/approle-test-{{ vault_resource_suffix }}"
         state: absent
       ignore_errors: true
