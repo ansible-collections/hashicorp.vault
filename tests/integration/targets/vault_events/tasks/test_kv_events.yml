@@ -38,7 +38,7 @@
 
     - name: Trigger KV delete event
       hashicorp.vault.kv2_secret:
-        path: integration-test/vault-events/kv-test
+        path: "integration-test/vault-events/kv-test-{{ vault_resource_suffix }}"
         state: absent
 
     - name: Wait for delete event
