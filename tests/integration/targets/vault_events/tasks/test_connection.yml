@@ -28,7 +28,7 @@
 
     - name: Trigger a KV event to verify subscription
       hashicorp.vault.kv2_secret:
-        path: integration-test/vault-events/connection-test
+        path: "integration-test/vault-events/connection-test-{{ vault_resource_suffix }}"
         data:
           test_id: "{{ ansible_date_time.epoch }}"
           triggered_by: "integration_test"
