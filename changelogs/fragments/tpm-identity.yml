@@ -3,4 +3,7 @@ minor_changes:
   - tpm_identity - Add new module to enroll HashiCorp Vault Enterprise TPM identities from an endorsement key PEM.
     By default the module sends a plain create request, so Vault rejects an endorsement key that is already
     registered (for example on a cloned VM). Set ``update=true`` to update the name and metadata of an existing
-    TPM identity.
+    TPM identity, or ``force_reenroll=true`` to replace the record that holds the name after the TPM hardware of a
+    host was replaced. ``force_reenroll`` deletes a record, so it checks the token permissions first, keeps the
+    metadata and the disabled flag of the replaced record, returns its ID as ``replaced_tpm_id`` and should only be
+    used in a play that targets the affected hosts.

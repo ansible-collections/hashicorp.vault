@@ -268,6 +268,57 @@ def test_register_tpm_with_id_updates_the_existing_record(tpm_client, authentica
     )
 
 
+@pytest.mark.parametrize("disabled", [True, False])
+def test_register_tpm_sends_disabled_when_given(tpm_client, authenticated_client, vault_config, disabled):
+    tpm_client.register_tpm(RSA_PEM, name=vault_config["tpm_name"], disabled=disabled)
+
+    authenticated_client._make_request.assert_called_once_with(
+        "POST",
+        "v1/identity/tpm",
+        json={"name": "host-1", "tpm_ek_public_key": RSA_PEM, "disabled": disabled},
+    )
+
+
+# get_capabilities
+
+
+def test_get_capabilities_request_and_result(tpm_client, authenticated_client):
+    authenticated_client._make_request.return_value = {
+        "identity/tpm": ["update"],
+        "identity/tpm/id/sha256-abc": ["delete", "read"],
+        "capabilities": ["update"],
+        "data": {"identity/tpm": ["update"], "identity/tpm/id/sha256-abc": ["delete", "read"]},
+    }
+
+    result = tpm_client.get_capabilities(["identity/tpm", "identity/tpm/id/sha256-abc"])
+
+    authenticated_client._make_request.assert_called_once_with(
+        "POST",
+        "v1/sys/capabilities-self",
+        json={"paths": ["identity/tpm", "identity/tpm/id/sha256-abc"]},
+    )
+    assert result == {"identity/tpm": ["update"], "identity/tpm/id/sha256-abc": ["delete", "read"]}
+
+
+def test_get_capabilities_reads_top_level_keys_when_there_is_no_data_wrapper(tpm_client, authenticated_client):
+    authenticated_client._make_request.return_value = {"identity/tpm": ["root"]}
+
+    assert tpm_client.get_capabilities(["identity/tpm"]) == {"identity/tpm": ["root"]}
+
+
+def test_get_capabilities_missing_path_has_no_capabilities(tpm_client, authenticated_client):
+    authenticated_client._make_request.return_value = {"data": {}}
+
+    assert tpm_client.get_capabilities(["identity/tpm"]) == {"identity/tpm": []}
+
+
+def test_get_capabilities_error_propagates(tpm_client, authenticated_client):
+    authenticated_client._make_request.side_effect = VaultPermissionError("denied", 403, [])
+
+    with pytest.raises(VaultPermissionError):
+        tpm_client.get_capabilities(["identity/tpm"])
+
+
 def test_register_tpm_without_name_lets_vault_generate_one(tpm_client, authenticated_client):
     """Not everyone names their TPMs: the name is omitted from the body and Vault generates one."""
     authenticated_client._make_request.return_value = _tpm_data("generated-name")

@@ -1,5 +1,5 @@
 ---
-# Integration tests for tpm_identity (state=present with ek_pem, update, and check mode).
+# Integration tests for tpm_identity (state=present with ek_pem, update, force_reenroll, and check mode).
 #
 # With update=false (the default) the module sends a plain create request and Vault rejects an EK that is already
 # registered, so a cloned VM is not mistaken for an enrolled host. With update=true the module computes the TPM ID
@@ -782,6 +782,359 @@
                   - child_enroll is changed
                   - child_enroll.tpm_id == tpm_identity_id_b
 
+        # ---------------------------------------------------------------------------------------------
+        # force_reenroll (hardware replacement). Vault never changes the EK of a record ("tpm_ek_public_key cannot
+        # be updated"), so the module deletes the old record by id and enrolls the new EK under the same name.
+        # At this point key A is enrolled in the main namespace under tpm_identity_name.
+        # ---------------------------------------------------------------------------------------------
+        - name: Without force_reenroll a new EK under an enrolled name fails and nothing changes
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            force_reenroll: false
+          register: force_off
+          ignore_errors: true
+
+        - name: Preview the replacement in check mode
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            force_reenroll: true
+          register: force_check
+          check_mode: true
+
+        - name: Read both ids after the failure and the preview
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ item.id }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: "{{ item.status }}"
+          loop:
+            - { id: "{{ tpm_identity_id_a }}", status: [200] }
+            - { id: "{{ tpm_identity_id_b }}", status: [404] }
+
+        - name: Assert the flag is off by default, and check mode writes nothing
+          ansible.builtin.assert:
+            that:
+              - force_off is failed
+              - "'already used by a TPM with a different endorsement key' in force_off.msg"
+              - force_check is changed
+              - force_check.tpm_id == tpm_identity_id_b
+              - not force_check.registered
+              - "'Would have replaced' in force_check.msg"
+              - tpm_identity_id_a in force_check.msg
+              - force_check.replaced_tpm_id == tpm_identity_id_a
+
+        - name: Replace the record with the new EK
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            metadata:
+              team: replaced-hardware
+            force_reenroll: true
+          register: force_on
+
+        - name: Read the old and the new record
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ item.id }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: "{{ item.status }}"
+            return_content: true
+          loop:
+            - { id: "{{ tpm_identity_id_a }}", status: [404] }
+            - { id: "{{ tpm_identity_id_b }}", status: [200] }
+          register: force_on_records
+
+        - name: Read the new record by name
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/name/{{ tpm_identity_name }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            return_content: true
+          register: force_on_by_name
+
+        - name: Assert the old id is gone and the new record holds the name
+          ansible.builtin.assert:
+            that:
+              - force_on is changed
+              - force_on.registered
+              - force_on.tpm_id == tpm_identity_id_b
+              - force_on.replaced_tpm_id == tpm_identity_id_a
+              - force_on.name == tpm_identity_name
+              - "force_on.metadata == {'team': 'replaced-hardware'}"
+              - not force_on.disabled
+              - force_on_by_name.json.data.id == tpm_identity_id_b
+              - "force_on_by_name.json.data.metadata == {'team': 'replaced-hardware'}"
+              - not force_on_by_name.json.data.disabled
+
+        - name: Re-run the replacement
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            metadata:
+              team: replaced-hardware
+            force_reenroll: true
+          register: force_again
+
+        - name: Re-run the replacement in check mode
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            metadata:
+              team: replaced-hardware
+            force_reenroll: true
+          register: force_again_check
+          check_mode: true
+
+        - name: Assert the re-run is idempotent
+          ansible.builtin.assert:
+            that:
+              - force_again is not changed
+              - force_again_check is not changed
+              - force_again.tpm_id == tpm_identity_id_b
+              - force_again.replaced_tpm_id is not defined
+
+        # Delete is by id and succeeds for a record that no longer exists (nil response), which is what makes
+        # the replacement safe to retry.
+        - name: Probe DELETE by id of the id that was replaced
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_a }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204]
+
+        # A new EK that is already registered under another name must not lead to a delete: Vault would reject the
+        # enrollment ("tpm record already exists ...") and the host would be left without a record.
+        - name: Register key A under another name
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_alias_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+
+        - name: Replace with an EK that is registered under another name
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            force_reenroll: true
+          register: force_registered_elsewhere
+          ignore_errors: true
+
+        - name: Replace with an EK that is registered under another name in check mode
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            force_reenroll: true
+          register: force_registered_elsewhere_check
+          check_mode: true
+          ignore_errors: true
+
+        - name: Read both records, which must be untouched
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ item }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            return_content: true
+          loop:
+            - "{{ tpm_identity_id_a }}"
+            - "{{ tpm_identity_id_b }}"
+          register: force_registered_elsewhere_records
+
+        - name: Assert nothing was deleted
+          ansible.builtin.assert:
+            that:
+              - force_registered_elsewhere is failed
+              - force_registered_elsewhere_check is failed
+              - "'already registered' in force_registered_elsewhere.msg"
+              - "'already registered' in force_registered_elsewhere_check.msg"
+              - force_registered_elsewhere_records.results[0].json.data.name == tpm_identity_alias_name
+              - force_registered_elsewhere_records.results[1].json.data.name == tpm_identity_name
+
+        # With update the module renames the record of key A, but the target name belongs to key B. Vault would
+        # answer "tpm name ... is already in use". The module names the other record and never deletes it.
+        - name: Rename key A to the name of key B with force_reenroll and update
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            force_reenroll: true
+            update: true
+          register: force_name_taken
+          ignore_errors: true
+
+        - name: Rename key A to the name of key B in check mode
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            force_reenroll: true
+            update: true
+          register: force_name_taken_check
+          check_mode: true
+          ignore_errors: true
+
+        - name: Read both records, which must be untouched
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ item }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            return_content: true
+          loop:
+            - "{{ tpm_identity_id_a }}"
+            - "{{ tpm_identity_id_b }}"
+          register: force_name_taken_records
+
+        - name: Assert a clear error and nothing deleted
+          ansible.builtin.assert:
+            that:
+              - force_name_taken is failed
+              - force_name_taken_check is failed
+              - "'already used by another TPM' in force_name_taken.msg"
+              - "'already used by another TPM' in force_name_taken_check.msg"
+              - tpm_identity_id_b in force_name_taken.msg
+              - force_name_taken_records.results[0].json.data.name == tpm_identity_alias_name
+              - force_name_taken_records.results[1].json.data.name == tpm_identity_name
+
+        - name: Remove key A again
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_a }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+
+        # Replacing back to key A with no metadata given: the new record keeps the metadata and the disabled flag of
+        # the replaced one, so a blocked host is not enabled again by replacing its TPM.
+        - name: Disable the current record through the API
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              disabled: true
+            status_code: [200, 204]
+
+        - name: Replace it with key A and no metadata
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            force_reenroll: true
+          register: force_back
+
+        - name: Read the old and the new record
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ item.id }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: "{{ item.status }}"
+            return_content: true
+          loop:
+            - { id: "{{ tpm_identity_id_b }}", status: [404] }
+            - { id: "{{ tpm_identity_id_a }}", status: [200] }
+          register: force_back_records
+
+        - name: Assert the new record keeps the metadata and the disabled flag
+          ansible.builtin.assert:
+            that:
+              - force_back is changed
+              - force_back.tpm_id == tpm_identity_id_a
+              - force_back.replaced_tpm_id == tpm_identity_id_b
+              - "force_back.replaced_metadata == {'team': 'replaced-hardware'}"
+              - force_back.replaced_disabled
+              - "force_back.metadata == {'team': 'replaced-hardware'}"
+              - force_back.disabled
+              - force_back_records.results[1].json.data.name == tpm_identity_name
+              - "force_back_records.results[1].json.data.metadata == {'team': 'replaced-hardware'}"
+              - force_back_records.results[1].json.data.disabled
+
+        - name: Without a record under the name force_reenroll only enrolls
+          hashicorp.vault.tpm_identity:
+            name: "force-new-{{ tpm_identity_resource_suffix }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            force_reenroll: true
+          register: force_new
+
+        - name: Assert a plain enrollment
+          ansible.builtin.assert:
+            that:
+              - force_new is changed
+              - force_new.tpm_id == tpm_identity_id_b
+              - "'enrolled successfully' in force_new.msg"
+
+        - name: Remove key B
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+
+        - name: Read-only token cannot replace a record
+          when: tpm_ro_token.json is defined
+          hashicorp.vault.tpm_identity:
+            token: "{{ tpm_ro_token.json.auth.client_token }}"
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            force_reenroll: true
+          register: force_read_only
+          ignore_errors: true
+          no_log: true
+
+        - name: Read the record the read-only token could not replace
+          when: tpm_ro_token.json is defined
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_a }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [200]
+
+        - name: Assert the read-only token was refused before anything was deleted
+          when: tpm_ro_token.json is defined
+          ansible.builtin.assert:
+            that:
+              - force_read_only is failed
+              - "'nothing was deleted' in force_read_only.msg"
+              - "'sys/capabilities-self' in force_read_only.msg"
+
+        # A token with the default policy can read its capabilities, so the module names the missing one.
+        - name: Create a token with the read-only policy and the default policy
+          when: tpm_policy is succeeded
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/auth/token/create"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              policies:
+                - "{{ tpm_identity_policy_name }}"
+              ttl: 15m
+            status_code: [200]
+            return_content: true
+          register: tpm_ro_default_token
+          no_log: true
+
+        - name: Read-only token with the default policy cannot replace a record
+          when: tpm_ro_default_token.json is defined
+          hashicorp.vault.tpm_identity:
+            token: "{{ tpm_ro_default_token.json.auth.client_token }}"
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            force_reenroll: true
+          register: force_read_only_default
+          ignore_errors: true
+          no_log: true
+
+        - name: Read the record the token could not replace
+          when: tpm_ro_default_token.json is defined
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_a }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [200]
+
+        - name: Assert the missing capability was named and nothing was deleted
+          when: tpm_ro_default_token.json is defined
+          ansible.builtin.assert:
+            that:
+              - force_read_only_default is failed
+              - "'needs the update capability on identity/tpm' in force_read_only_default.msg"
+              - "'nothing was deleted' in force_read_only_default.msg"
       always:
         - name: Remove the TPM records created by this test
           ansible.builtin.uri:

@@ -153,12 +153,29 @@ class VaultTpm:
                 f"This module requires Vault Enterprise >= {min_version}. Found: {version or 'unknown'}."
             )
 
+    def get_capabilities(self, paths: List[str]) -> Dict[str, List[str]]:
+        """
+        Read the capabilities of the current token on the given paths via POST /sys/capabilities-self.
+
+        The paths are relative to the namespace of the client, like the TPM API paths themselves.
+
+        Args:
+            paths (list): The API paths to check, e.g. ``["identity/tpm", "identity/tpm/id/sha256-<hex>"]``.
+
+        Returns:
+            dict: The list of capabilities for each requested path, e.g. ``{"identity/tpm": ["update"]}``.
+        """
+        response = self._client._make_request("POST", "v1/sys/capabilities-self", json={"paths": paths})
+        data = response.get("data") or response
+        return {path: list(data.get(path) or []) for path in paths}
+
     def register_tpm(
         self,
         ek_pem: str,
         name: Optional[str] = None,
         metadata: Optional[Dict[str, str]] = None,
         tpm_id: Optional[str] = None,
+        disabled: Optional[bool] = None,
     ) -> dict:
         """
         Enroll or update a TPM identity via POST /identity/tpm.
@@ -173,6 +190,8 @@ class VaultTpm:
             name (str, optional): The name of the TPM identity.
             metadata (dict, optional): Metadata key-value pairs to store with the TPM.
             tpm_id (str, optional): The ID of an existing TPM identity to update.
+            disabled (bool, optional): Whether the TPM is disabled. If it is not given, a new record is enabled and
+                an existing record keeps its flag.
 
         Returns:
             dict: The JSON response from Vault, with the TPM record under ``data``.
@@ -189,6 +208,8 @@ class VaultTpm:
             body["name"] = name
         if metadata is not None:
             body["metadata"] = metadata
+        if disabled is not None:
+            body["disabled"] = disabled
 
         logger.debug("POST TPM identity %s", name or "(unnamed)")
         return self._client._make_request("POST", "v1/identity/tpm", json=body)
