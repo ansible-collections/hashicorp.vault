@@ -3,6 +3,10 @@
 tpm_identity_resource_suffix: "{{ vault_resource_suffix | default('tpm01') }}"
 tpm_identity_name: "ansible-tpm-{{ tpm_identity_resource_suffix }}"
 tpm_identity_alias_name: "ansible-tpm-alias-{{ tpm_identity_resource_suffix }}"
+tpm_identity_absent_name: "ansible-tpm-absent-{{ tpm_identity_resource_suffix }}"
+tpm_identity_absent_group: "ansible-tpm-absent-group-{{ tpm_identity_resource_suffix }}"
+tpm_identity_absent_policy_name: "tpm-identity-no-update-{{ tpm_identity_resource_suffix }}"
+tpm_identity_group_api: "{{ vault_url | regex_replace('/+$', '') }}/v1/identity/tpmgroup"
 tpm_identity_api: "{{ vault_url | regex_replace('/+$', '') }}/v1/identity/tpm"
 tpm_identity_health_url: "{{ vault_url | regex_replace('/+$', '') }}/v1/sys/health?sealedcode=299&standbycode=299"
 

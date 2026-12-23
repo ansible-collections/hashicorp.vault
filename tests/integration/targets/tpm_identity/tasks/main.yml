@@ -1,5 +1,5 @@
 ---
-# Integration tests for tpm_identity (state=present with ek_pem, update, force_reenroll, and check mode).
+# Integration tests for tpm_identity (state=present with ek_pem, update, force_reenroll, state=absent, and check mode).
 #
 # With update=false (the default) the module sends a plain create request and Vault rejects an EK that is already
 # registered, so a cloned VM is not mistaken for an enrolled host. With update=true the module computes the TPM ID
@@ -1135,6 +1135,352 @@
               - force_read_only_default is failed
               - "'needs the update capability on identity/tpm' in force_read_only_default.msg"
               - "'nothing was deleted' in force_read_only_default.msg"
+
+        # ---------------------------------------------------------------------------------------------
+        # state=absent. Key B is enrolled under its own name, so nothing here depends on the state that the
+        # sections above left behind.
+        # ---------------------------------------------------------------------------------------------
+        - name: Remove key B and the group left over from an earlier run
+          ansible.builtin.uri:
+            url: "{{ item }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+          loop:
+            - "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            - "{{ tpm_identity_group_api }}/name/{{ tpm_identity_absent_group }}"
+
+        - name: Enroll key B for the absent tests
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            metadata:
+              team: decommission
+          register: absent_enroll
+
+        - name: Absent in check mode reports a change and removes nothing
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            state: absent
+          register: absent_check
+          check_mode: true
+
+        - name: Read the record after the check mode run
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [200]
+          register: absent_after_check
+
+        - name: Assert check mode changed nothing (T-17)
+          ansible.builtin.assert:
+            that:
+              - absent_enroll is changed
+              - absent_check is changed
+              - absent_check.registered
+              - absent_check.tpm_id == tpm_identity_id_b
+              - "'Would have removed' in absent_check.msg"
+              - not absent_after_check.json.data.disabled
+              - "absent_after_check.json.data.metadata == {'team': 'decommission'}"
+
+        # A name that now belongs to another host's TPM must not remove that host. Key A is not the key of this name.
+        - name: Absent with the EK of another host fails and removes nothing
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            state: absent
+            ek_pem: "{{ tpm_identity_pem_a }}"
+          register: absent_wrong_ek
+          ignore_errors: true
+
+        - name: Read the record after the refused run
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [200]
+          register: absent_after_wrong_ek
+
+        - name: Assert the wrong EK was refused and the record is untouched
+          ansible.builtin.assert:
+            that:
+              - absent_wrong_ek is failed
+              - "'does not match' in absent_wrong_ek.msg"
+              - "'nothing was deleted' in absent_wrong_ek.msg"
+              - not absent_after_wrong_ek.json.data.disabled
+
+        - name: Add the record to a TPM group
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_group_api }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              name: "{{ tpm_identity_absent_group }}"
+              member_tpm_ids:
+                - "{{ tpm_identity_id_b }}"
+            status_code: [200, 204]
+
+        - name: Remove the record (disable first, the default)
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            state: absent
+          register: absent_run
+
+        - name: Read the record by id and by name after the removal
+          ansible.builtin.uri:
+            url: "{{ item }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [404]
+          loop:
+            - "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            - "{{ tpm_identity_api }}/name/{{ tpm_identity_absent_name }}"
+
+        - name: Read the group after the removal
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_group_api }}/name/{{ tpm_identity_absent_group }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [200]
+          register: absent_group
+
+        - name: Assert the record was disabled, deleted and left its group (T-10, T-14)
+          ansible.builtin.assert:
+            that:
+              - absent_run is changed
+              - not absent_run.registered
+              - absent_run.tpm_id == tpm_identity_id_b
+              - absent_run.name == tpm_identity_absent_name
+              - "absent_run.metadata == {'team': 'decommission'}"
+              - absent_run.disabled
+              - "'disabled and removed' in absent_run.msg"
+              - tpm_identity_id_b not in (absent_group.json.data.member_tpm_ids or [])
+
+        - name: Remove the record again
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            state: absent
+          register: absent_again
+
+        - name: Remove the record again in check mode
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            state: absent
+          register: absent_again_check
+          check_mode: true
+
+        - name: Assert a second run is idempotent
+          ansible.builtin.assert:
+            that:
+              - absent_again is not changed
+              - not absent_again.registered
+              - "'already absent' in absent_again.msg"
+              - absent_again_check is not changed
+
+        # Vault does not route a name with a space, so the module has to refuse it instead of saying "already absent".
+        - name: Absent with a name Vault does not accept fails
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }} 01"
+            state: absent
+          register: absent_bad_name
+          ignore_errors: true
+
+        - name: Assert the invalid name was refused
+          ansible.builtin.assert:
+            that:
+              - absent_bad_name is failed
+              - "'Invalid name' in absent_bad_name.msg"
+              - "'Nothing was deleted' in absent_bad_name.msg"
+
+        - name: Enroll key B under another name
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}-other"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+
+        # The name has no record, but the key is registered, so the host is not absent.
+        - name: Absent with an EK that is registered under another name fails
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            state: absent
+            ek_pem: "{{ tpm_identity_pem_b }}"
+          register: absent_other_name
+          ignore_errors: true
+
+        - name: Read the record after the refused run
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [200]
+          register: absent_after_other_name
+
+        - name: Assert the record under the other name was refused and is untouched
+          ansible.builtin.assert:
+            that:
+              - absent_other_name is failed
+              - "'registered as TPM ID' in absent_other_name.msg"
+              - "'nothing was deleted' in absent_other_name.msg"
+              - absent_other_name.tpm_id == tpm_identity_id_b
+              - absent_after_other_name.json.data.name == tpm_identity_absent_name ~ '-other'
+
+        - name: Remove the record under the other name
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}-other"
+            state: absent
+            ek_pem: "{{ tpm_identity_pem_b }}"
+
+        - name: Enroll key B again for the disable_first false run
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+          register: absent_enroll_again
+
+        - name: Remove the record without disabling it
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            state: absent
+            disable_first: false
+            ek_pem: "{{ tpm_identity_pem_b }}"
+          register: absent_no_disable
+
+        - name: Read the record after the removal without disabling
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [404]
+
+        - name: Assert the record was removed without a disable step
+          ansible.builtin.assert:
+            that:
+              - absent_enroll_again is changed
+              - absent_no_disable is changed
+              - not absent_no_disable.registered
+              - not absent_no_disable.disabled
+              - "absent_no_disable.msg is search('removed$')"
+              - "'disabled and' not in absent_no_disable.msg"
+
+        # A record that is disabled already is deleted without a second disable.
+        - name: Enroll key B again and disable it through the API
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              name: "{{ tpm_identity_absent_name }}"
+              tpm_ek_public_key: "{{ tpm_identity_pem_b }}"
+              disabled: true
+            status_code: [200]
+
+        - name: Remove the disabled record
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            state: absent
+          register: absent_disabled
+
+        - name: Assert the disabled record was removed
+          ansible.builtin.assert:
+            that:
+              - absent_disabled is changed
+              - absent_disabled.disabled
+              - "'disabled and' not in absent_disabled.msg"
+
+        # A token that may read and delete but not update. With disable_first the module must refuse before it
+        # changes anything, so the record is neither disabled nor deleted. Without it the same token succeeds.
+        - name: Create a policy that cannot update TPM identities
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/sys/policies/acl/{{ tpm_identity_absent_policy_name }}"
+            method: PUT
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              policy: |
+                path "identity/tpm/*" {
+                  capabilities = ["read", "delete"]
+                }
+            status_code: [200, 204]
+          register: absent_policy
+          ignore_errors: true
+
+        - name: Create a token with that policy and the default policy
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/auth/token/create"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              policies:
+                - "{{ tpm_identity_absent_policy_name }}"
+              ttl: 15m
+            status_code: [200]
+            return_content: true
+          register: absent_token
+          no_log: true
+          when: absent_policy is succeeded
+
+        - name: Exercise a token that cannot update
+          when: absent_policy is succeeded and absent_token is succeeded
+          block:
+            - name: Enroll key B again
+              hashicorp.vault.tpm_identity:
+                name: "{{ tpm_identity_absent_name }}"
+                ek_pem: "{{ tpm_identity_pem_b }}"
+
+            - name: Remove the record with a token that cannot update
+              hashicorp.vault.tpm_identity:
+                token: "{{ absent_token.json.auth.client_token }}"
+                name: "{{ tpm_identity_absent_name }}"
+                state: absent
+              register: absent_no_update
+              ignore_errors: true
+              no_log: true
+
+            - name: Read the record the token could not remove
+              ansible.builtin.uri:
+                url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+                method: GET
+                headers: "{{ tpm_headers }}"
+                status_code: [200]
+              register: absent_after_no_update
+
+            - name: Assert the module refused before it changed anything
+              ansible.builtin.assert:
+                that:
+                  - absent_no_update is failed
+                  - "'needs the update capability on identity/tpm/id/' in absent_no_update.msg"
+                  - "'nothing was changed' in absent_no_update.msg"
+                  - "'disable_first=false' in absent_no_update.msg"
+                  - not absent_after_no_update.json.data.disabled
+
+            - name: Remove the record with the same token and disable_first false
+              hashicorp.vault.tpm_identity:
+                token: "{{ absent_token.json.auth.client_token }}"
+                name: "{{ tpm_identity_absent_name }}"
+                state: absent
+                disable_first: false
+              register: absent_delete_only
+              no_log: true
+
+            - name: Assert the delete alone was allowed
+              ansible.builtin.assert:
+                that:
+                  - absent_delete_only is changed
+                  - not absent_delete_only.disabled
+
+        - name: Present without ek_pem is rejected by the argument check
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+          register: present_without_ek
+          ignore_errors: true
+
+        - name: Assert present without ek_pem fails in the argument check
+          ansible.builtin.assert:
+            that:
+              - present_without_ek is failed
+              - "'ek_pem' in present_without_ek.msg"
+
       always:
         - name: Remove the TPM records created by this test
           ansible.builtin.uri:
@@ -1145,6 +1491,17 @@
           loop:
             - "{{ tpm_identity_id_a }}"
             - "{{ tpm_identity_id_b }}"
+          ignore_errors: true
+
+        - name: Remove the TPM group and the policy created by the absent tests
+          ansible.builtin.uri:
+            url: "{{ item }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+          loop:
+            - "{{ tpm_identity_group_api }}/name/{{ tpm_identity_absent_group }}"
+            - "{{ vault_url | regex_replace('/+$', '') }}/v1/sys/policies/acl/{{ tpm_identity_absent_policy_name }}"
           ignore_errors: true
 
         - name: Remove the child namespace

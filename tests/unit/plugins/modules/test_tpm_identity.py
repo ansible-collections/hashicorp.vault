@@ -71,6 +71,7 @@ def mock_module():
         "ek_pem": EK_PEM,
         "update": False,
         "force_reenroll": False,
+        "disable_first": True,
         "metadata": None,
     }
     module.check_mode = False
@@ -1061,8 +1062,12 @@ def test_argument_spec():
     assert spec["token"]["no_log"] is True
     assert spec["secret_id"]["no_log"] is True
     assert spec["name"]["required"] is True
-    assert spec["ek_pem"]["required"] is True
-    assert spec["state"]["choices"] == ["present"]
+    assert "required" not in spec["ek_pem"]
+    assert captured["required_if"] == [("state", "present", ("ek_pem",))]
+    assert spec["state"]["choices"] == ["present", "absent"]
+    assert spec["state"]["default"] == "present"
+    assert spec["disable_first"]["type"] == "bool"
+    assert spec["disable_first"]["default"] is True
     assert spec["update"]["type"] == "bool"
     assert spec["update"]["default"] is False
     assert spec["force_reenroll"]["type"] == "bool"
@@ -1080,3 +1085,503 @@ def test_module_runs_main_when_executed_as_a_script():
                 runpy.run_module(MODULE, run_name="__main__")
 
     module_cls.assert_called_once()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# state=absent
+# ---------------------------------------------------------------------------------------------------------------------
+
+ID_PATH = f"identity/tpm/id/{EK_ID}"
+
+
+def _absent(mock_module, client, record="default", **params):
+    """Set up state=absent. Without ek_pem unless given, because the module does not need it."""
+    mock_module.params.update(state="absent", ek_pem=None)
+    mock_module.params.update(params)
+    client.tpm.read_tpm.return_value = _record() if record == "default" else record
+
+
+def _call_names(client):
+    return [c[0] for c in client.tpm.method_calls]
+
+
+def test_absent_disables_then_deletes_by_id(mock_module, client):
+    _absent(mock_module, client, metadata=None)
+    client.tpm.read_tpm.return_value = _record(metadata={"env": "prod"})
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.check_vault_version.assert_called_once_with()
+    client.tpm.read_tpm.assert_called_once_with("host-1")
+    client.tpm.update_tpm.assert_called_once_with(EK_ID, disabled=True)
+    client.tpm.delete_tpm.assert_called_once_with(EK_ID)
+    client.tpm.register_tpm.assert_not_called()
+    names = _call_names(client)
+    assert names.index("update_tpm") < names.index("delete_tpm")
+    assert result == {
+        "changed": True,
+        "msg": f"TPM identity 'host-1' (TPM ID {EK_ID}) disabled and removed",
+        "tpm_id": EK_ID,
+        "registered": False,
+        "name": "host-1",
+        "metadata": {"env": "prod"},
+        "disabled": True,
+    }
+
+
+def test_absent_does_not_need_ek_pem(mock_module, client):
+    _absent(mock_module, client)
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["changed"] is True
+
+
+def test_absent_checks_the_permissions_for_both_writes_before_the_first_one(mock_module, client):
+    _absent(mock_module, client)
+
+    _run(mock_module, client)
+
+    client.tpm.get_capabilities.assert_called_once_with([ID_PATH])
+    names = _call_names(client)
+    assert names.index("get_capabilities") < names.index("update_tpm")
+
+
+@pytest.mark.parametrize(
+    "granted, needed",
+    [
+        (["read", "delete"], "update"),
+        (["read", "update"], "delete"),
+        ([], "update"),
+        (["deny", "update", "delete"], "update"),
+    ],
+)
+def test_absent_without_the_needed_capability_changes_nothing(mock_module, client, granted, needed):
+    _absent(mock_module, client)
+    client.tpm.get_capabilities.side_effect = None
+    client.tpm.get_capabilities.return_value = {ID_PATH: granted}
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    message = f"The token needs the {needed} capability on {ID_PATH} to remove a TPM identity, so nothing was changed."
+    # The disable_first=false hint only helps when update is the only capability that is missing.
+    hint = (
+        " To remove the record without disabling it first, set disable_first=false. "
+        "The record is then not disabled before it is deleted."
+    )
+    assert result["msg"] == message + (hint if granted == ["read", "delete"] else "")
+    _no_writes(client)
+
+
+def test_absent_accepts_a_root_token(mock_module, client):
+    _absent(mock_module, client)
+    client.tpm.get_capabilities.side_effect = None
+    client.tpm.get_capabilities.return_value = {ID_PATH: ["root"]}
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.delete_tpm.assert_called_once_with(EK_ID)
+
+
+@pytest.mark.parametrize("error", [VaultPermissionError("denied", 403, []), VaultApiError("boom", 500, [])])
+def test_absent_fails_closed_when_the_capabilities_cannot_be_read(mock_module, client, error):
+    _absent(mock_module, client)
+    client.tpm.get_capabilities.side_effect = error
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "so nothing was changed" in result["msg"]
+    assert "sys/capabilities-self" in result["msg"]
+    _no_writes(client)
+
+
+def test_absent_without_disable_first_deletes_directly(mock_module, client):
+    _absent(mock_module, client, disable_first=False)
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.update_tpm.assert_not_called()
+    client.tpm.get_capabilities.assert_not_called()
+    client.tpm.delete_tpm.assert_called_once_with(EK_ID)
+    assert result["changed"] is True
+    assert result["msg"] == f"TPM identity 'host-1' (TPM ID {EK_ID}) removed"
+    assert result["disabled"] is False
+    assert result["registered"] is False
+
+
+def test_absent_does_not_disable_a_record_that_is_already_disabled(mock_module, client):
+    _absent(mock_module, client, record=_record(disabled=True))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.update_tpm.assert_not_called()
+    client.tpm.get_capabilities.assert_not_called()
+    client.tpm.delete_tpm.assert_called_once_with(EK_ID)
+    assert result["msg"] == f"TPM identity 'host-1' (TPM ID {EK_ID}) removed"
+    assert result["disabled"] is True
+
+
+@pytest.mark.parametrize("record", [None, {}])
+def test_absent_is_idempotent_when_there_is_no_record(mock_module, client, record):
+    _absent(mock_module, client, record=record)
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    _no_writes(client)
+    client.tpm.get_capabilities.assert_not_called()
+    assert result == {
+        "changed": False,
+        "msg": "TPM identity 'host-1' is already absent",
+        "registered": False,
+    }
+
+
+def test_absent_reports_the_stored_name_when_vault_matched_it_ignoring_case(mock_module, client):
+    # Vault lowercases names in its lookup index, so a differently spelled name finds the record.
+    mock_module.params["name"] = "HOST-1"
+    _absent(mock_module, client, record=_record(name="host-1"))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.read_tpm.assert_called_once_with("HOST-1")
+    client.tpm.delete_tpm.assert_called_once_with(EK_ID)
+    assert result["name"] == "host-1"
+
+
+def test_absent_ignores_the_options_of_state_present(mock_module, client):
+    _absent(mock_module, client, update=True, force_reenroll=True, metadata={"a": "b"})
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.register_tpm.assert_not_called()
+    client.tpm.delete_tpm.assert_called_once_with(EK_ID)
+    assert result["metadata"] == {}
+
+
+def test_absent_with_matching_ek_pem_removes_the_record(mock_module, client):
+    _absent(mock_module, client, ek_pem=EK_PEM)
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.delete_tpm.assert_called_once_with(EK_ID)
+    assert result["changed"] is True
+
+
+def test_absent_with_another_ek_pem_deletes_nothing(mock_module, client):
+    # The name now belongs to another host's TPM. Removing it would decommission the wrong host.
+    _absent(mock_module, client, ek_pem=EK_PEM, record=_record(tpm_id=OLD_ID))
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"] == (
+        f"TPM identity 'host-1' has TPM ID {OLD_ID}, which does not match the TPM ID {EK_ID} of ek_pem, "
+        "so nothing was deleted. Check that name and ek_pem belong to the same host."
+    )
+    assert result["tpm_id"] == OLD_ID
+    _no_writes(client)
+    client.tpm.get_capabilities.assert_not_called()
+
+
+def test_absent_with_ek_pem_is_idempotent_when_there_is_no_record(mock_module, client):
+    _absent(mock_module, client, ek_pem=EK_PEM, record=None)
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["changed"] is False
+    client.tpm.read_tpm_by_id.assert_called_once_with(EK_ID)
+    _no_writes(client)
+
+
+def test_absent_with_ek_pem_registered_under_another_name_deletes_nothing(mock_module, client):
+    _absent(mock_module, client, ek_pem=EK_PEM, record=None)
+    client.tpm.read_tpm_by_id.return_value = _record(name="other-host")
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"] == (
+        f"No TPM identity is named 'host-1', but the endorsement key of ek_pem is registered as TPM ID {EK_ID} "
+        "under the name 'other-host', so nothing was deleted. Use that name, or check that name and ek_pem belong "
+        "to the same host."
+    )
+    assert result["tpm_id"] == EK_ID
+    _no_writes(client)
+
+
+def test_absent_without_ek_pem_does_not_look_up_by_id_when_there_is_no_record(mock_module, client):
+    _absent(mock_module, client, record=None)
+
+    _run(mock_module, client)
+
+    client.tpm.read_tpm_by_id.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["web 01", "web/01", "-web", "web-", ".web", "web.", "web\n", "", "höst"])
+def test_absent_with_a_name_vault_does_not_route_fails_locally(mock_module, client, name):
+    mock_module.params["name"] = name
+    _absent(mock_module, client)
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"].startswith(f"Invalid name {name!r}:")
+    assert result["msg"].endswith("Nothing was deleted.")
+    client.tpm.check_vault_version.assert_not_called()
+    client.tpm.read_tpm.assert_not_called()
+    _no_writes(client)
+
+
+@pytest.mark.parametrize("name", ["host-1", "web.01", "web_01", "_web", "a", "A-b.c_d", "01"])
+def test_absent_accepts_the_names_vault_routes(mock_module, client, name):
+    mock_module.params["name"] = name
+    _absent(mock_module, client, record=_record(name=name))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.read_tpm.assert_called_once_with(name)
+
+
+def test_absent_with_whitespace_variant_of_ek_pem_matches(mock_module, client):
+    _absent(mock_module, client, ek_pem="  \n" + EK_PEM.replace("\n", "\r\n"))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["changed"] is True
+
+
+@pytest.mark.parametrize("bad_pem", ["not a pem", "", EK_PEM.replace("PUBLIC KEY", "CERTIFICATE"), 123])
+def test_absent_with_a_bad_ek_pem_fails_locally(mock_module, client, bad_pem):
+    _absent(mock_module, client, ek_pem=bad_pem)
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"].startswith("Invalid ek_pem:")
+    client.tpm.check_vault_version.assert_not_called()
+    client.tpm.read_tpm.assert_not_called()
+    _no_writes(client)
+
+
+def test_absent_check_mode_makes_no_write(mock_module, client):
+    mock_module.check_mode = True
+    _absent(mock_module, client)
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    _no_writes(client)
+    assert result["changed"] is True
+    assert result["registered"] is True
+    assert result["tpm_id"] == EK_ID
+    assert result["name"] == "host-1"
+    assert result["disabled"] is False
+    assert result["msg"] == f"Would have removed TPM identity 'host-1' (TPM ID {EK_ID}) if not in check mode."
+
+
+def test_absent_check_mode_reports_a_missing_permission(mock_module, client):
+    # The capabilities call only reads, so check mode can warn about a run that would fail.
+    mock_module.check_mode = True
+    _absent(mock_module, client)
+    client.tpm.get_capabilities.side_effect = None
+    client.tpm.get_capabilities.return_value = {ID_PATH: ["read", "delete"]}
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "needs the update capability" in result["msg"]
+    _no_writes(client)
+
+
+def test_absent_check_mode_when_there_is_no_record(mock_module, client):
+    mock_module.check_mode = True
+    _absent(mock_module, client, record=None)
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["changed"] is False
+    _no_writes(client)
+
+
+def test_absent_record_deleted_by_another_run_before_the_disable_is_not_an_error(mock_module, client):
+    _absent(mock_module, client)
+    client.tpm.update_tpm.side_effect = VaultSecretNotFoundError("not found", 404, [])
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.delete_tpm.assert_not_called()
+    assert result["changed"] is False
+    assert result["msg"] == "TPM identity 'host-1' is already absent"
+
+
+def test_absent_disable_failure_does_not_delete(mock_module, client):
+    _absent(mock_module, client)
+    client.tpm.update_tpm.side_effect = VaultApiError("boom", 500, [])
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"] == "Vault API error: boom"
+    client.tpm.delete_tpm.assert_not_called()
+
+
+def test_absent_delete_failure_after_the_disable_says_the_record_is_disabled(mock_module, client):
+    _absent(mock_module, client)
+    client.tpm.delete_tpm.side_effect = VaultApiError("boom", 500, [])
+    client.tpm.read_tpm_by_id.return_value = _record(disabled=True)
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    client.tpm.update_tpm.assert_called_once_with(EK_ID, disabled=True)
+    client.tpm.read_tpm_by_id.assert_called_once_with(EK_ID)
+    assert result["msg"] == (
+        f"Deleting TPM identity 'host-1' (TPM ID {EK_ID}) failed: boom. "
+        "It was disabled first, so the host can no longer authenticate, but the record still exists. "
+        "Run the task again."
+    )
+    assert result["tpm_id"] == EK_ID
+    assert result["registered"] is True
+    assert result["disabled"] is True
+
+
+def test_absent_delete_failure_without_disable_says_the_record_still_exists(mock_module, client):
+    _absent(mock_module, client, disable_first=False)
+    client.tpm.delete_tpm.side_effect = VaultApiError("boom", 500, [])
+    client.tpm.read_tpm_by_id.return_value = _record()
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"] == (
+        f"Deleting TPM identity 'host-1' (TPM ID {EK_ID}) failed: boom. The record still exists. Run the task again."
+    )
+    assert result["registered"] is True
+    assert result["disabled"] is False
+
+
+def test_absent_delete_failure_on_a_record_that_was_already_disabled_does_not_claim_it_disabled_it(mock_module, client):
+    _absent(mock_module, client, record=_record(disabled=True))
+    client.tpm.delete_tpm.side_effect = VaultApiError("boom", 500, [])
+    client.tpm.read_tpm_by_id.return_value = _record(disabled=True)
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "disabled first" not in result["msg"]
+    assert "The record still exists." in result["msg"]
+
+
+def test_absent_delete_that_vault_applied_despite_an_error_is_a_success(mock_module, client):
+    # A request that timed out after Vault accepted it.
+    _absent(mock_module, client)
+    client.tpm.delete_tpm.side_effect = VaultApiError("timeout", None, [])
+    client.tpm.read_tpm_by_id.return_value = None
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["changed"] is True
+    assert result["registered"] is False
+    assert result["disabled"] is True
+    assert "although the delete request reported an error: timeout" in result["msg"]
+    # The error must be visible in the normal playbook output, not only in msg of a changed task.
+    mock_module.warn.assert_called_once_with(
+        f"The delete request for TPM identity 'host-1' (TPM ID {EK_ID}) reported an error, but the record is gone, "
+        "so the task is reported as changed: timeout"
+    )
+
+
+def test_absent_warns_only_when_a_delete_error_was_swallowed(mock_module, client):
+    _absent(mock_module, client)
+
+    _, failed = _run(mock_module, client)
+
+    assert not failed
+    mock_module.warn.assert_not_called()
+
+
+def test_absent_does_not_warn_when_the_record_is_still_there_after_a_failed_delete(mock_module, client):
+    _absent(mock_module, client)
+    client.tpm.delete_tpm.side_effect = VaultApiError("boom", 500, [])
+    client.tpm.read_tpm_by_id.return_value = _record(disabled=True)
+
+    _, failed = _run(mock_module, client)
+
+    assert failed
+    mock_module.warn.assert_not_called()
+
+
+def test_absent_delete_failure_reports_an_unknown_state_when_the_reread_fails(mock_module, client):
+    _absent(mock_module, client)
+    client.tpm.delete_tpm.side_effect = VaultApiError("boom", 500, [])
+    client.tpm.read_tpm_by_id.side_effect = RuntimeError("connection reset")
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "it is not known whether the record still exists: connection reset" in result["msg"]
+    assert result["tpm_id"] == EK_ID
+    mock_module.warn.assert_not_called()
+
+
+def test_absent_delete_permission_denied_is_reported_with_the_state_left_behind(mock_module, client):
+    _absent(mock_module, client, disable_first=False)
+    client.tpm.delete_tpm.side_effect = VaultPermissionError("denied", 403, [])
+    client.tpm.read_tpm_by_id.return_value = _record()
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "failed: denied" in result["msg"]
+    assert result["registered"] is True
+
+
+def test_absent_permission_denied_on_read(mock_module, client):
+    _absent(mock_module, client)
+    client.tpm.read_tpm.side_effect = VaultPermissionError("denied", 403, [])
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"] == "Permission denied: denied"
+    _no_writes(client)
+
+
+def test_absent_on_oss_vault_fails_before_any_read(mock_module, client):
+    _absent(mock_module, client)
+    client.tpm.check_vault_version.side_effect = VaultApiError(
+        "This module requires Vault Enterprise >= 2.2.0. Found: 1.16.0.", None, None
+    )
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "requires Vault Enterprise >= 2.2.0" in result["msg"]
+    client.tpm.read_tpm.assert_not_called()
+    _no_writes(client)
+
+
+def test_absent_never_leaks_the_token(mock_module, client):
+    _absent(mock_module, client)
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert "test-token" not in repr(result)

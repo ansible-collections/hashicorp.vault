@@ -6,4 +6,10 @@ minor_changes:
     TPM identity, or ``force_reenroll=true`` to replace the record that holds the name after the TPM hardware of a
     host was replaced. ``force_reenroll`` deletes a record, so it checks the token permissions first, keeps the
     metadata and the disabled flag of the replaced record, returns its ID as ``replaced_tpm_id`` and should only be
-    used in a play that targets the affected hosts.
+    used in a play that targets the affected hosts. Use ``state=absent`` to remove the TPM identity that has the
+    ``name``, for example when a host is decommissioned. By default the record is disabled first and then deleted
+    (``disable_first=true``), both by TPM ID, after checking that the token may do both. A name that has no record is
+    not an error. ``ek_pem`` is only required for ``state=present``. If it is given with ``state=absent``, the record is
+    only removed when it has the TPM ID of that key, and a key that is registered under another name is an error
+    instead of "already absent". With ``state=absent`` a ``name`` that Vault does not route, for example one with a
+    space, is rejected.
