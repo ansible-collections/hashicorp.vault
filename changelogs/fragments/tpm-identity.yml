@@ -12,4 +12,7 @@ minor_changes:
     not an error. ``ek_pem`` is only required for ``state=present``. If it is given with ``state=absent``, the record is
     only removed when it has the TPM ID of that key, and a key that is registered under another name is an error
     instead of "already absent". With ``state=absent`` a ``name`` that Vault does not route, for example one with a
-    space, is rejected.
+    space, is rejected. Use ``member_of_groups`` with ``state=present`` to add the TPM identity to existing TPM groups.
+    The module reads the groups and checks the permissions before it enrolls anything, keeps the other members of a
+    group, writes nothing if the TPM is already a member, fails if a group does not exist, reads the group after the
+    write to report a lost update, and returns the groups it added to as ``groups_added``.

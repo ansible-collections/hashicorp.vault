@@ -56,7 +56,7 @@ options:
         can be repeated. Vault also removes the TPM from all TPM groups when the record is deleted.
       - With V(absent) the O(name) must only contain letters, digits, C(_), C(.) and C(-), and must start and end with
         a letter, digit or C(_), because Vault does not route other names. The module fails for any other name.
-      - O(update), O(force_reenroll) and O(metadata) have no effect with V(absent).
+      - O(update), O(force_reenroll), O(metadata) and O(member_of_groups) have no effect with V(absent).
     type: str
     choices: [present, absent]
     default: present
@@ -86,8 +86,8 @@ options:
       - The new record keeps what the replaced record had. If O(metadata) is not given, the metadata of the replaced
         record is copied. If O(metadata) is given, it is used instead. A replaced record that was disabled stays
         disabled, so a host that was blocked is not enabled again by replacing its TPM.
-      - Deleting a TPM identity also removes it from all TPM groups, and the module does not add the new record to
-        them again. The old TPM ID no longer exists afterwards. It is returned as RV(replaced_tpm_id), together with
+      - Deleting a TPM identity also removes it from all TPM groups. The new record is only added to the groups in
+        O(member_of_groups). The old TPM ID no longer exists afterwards. It is returned as RV(replaced_tpm_id), together with
         the metadata and the disabled flag that the old record had as RV(replaced_metadata) and
         RV(replaced_disabled). They are also returned when the enrollment fails after the delete, so that the
         record can be restored.
@@ -152,6 +152,35 @@ options:
       - If it is not given, the stored metadata is left as it is. With O(force_reenroll=true) the metadata of the
         replaced TPM identity is copied to the new one.
     type: dict
+  member_of_groups:
+    description:
+      - Names of existing TPM groups that the TPM identity is added to.
+      - Only used with O(state=present). It has no effect with V(absent), because Vault removes a deleted TPM from all
+        its groups.
+      - The groups are added to after the TPM identity was enrolled, updated or re-enrolled, and also when it is
+        already up to date, so that running the task again repairs the membership. A group that already has the TPM as a
+        member is not written. The other members of a group are kept.
+      - A group that does not exist is an error and nothing is changed. Vault would create it, but the module only adds
+        hosts to groups that exist.
+      - The module reads the groups and checks the permissions before it enrolls anything. If adding to a group fails
+        after the enrollment, the module fails and says that the host is enrolled but not in the group. Run the task
+        again to finish.
+      - Vault replaces the whole member list of a group on every write and has no compare-and-set. The module reads the
+        list again right before it writes, but two hosts that join the same group at the same moment can still
+        overwrite each other. When many hosts join one group, run the task with C(throttle:1) or C(serial:1).
+      - After a write the module reads the group once more. If the TPM is not in it, because another request replaced
+        the list in between, the task fails and reports it. Run the task again to add the TPM.
+      - Every join sends the whole member list, so the size of a request grows with the group. This is fine for
+        groups of hundreds of hosts. For groups of thousands, expect slower runs and keep C(throttle:1).
+      - Deleting a TPM identity removes it from all groups. With O(force_reenroll=true) the new record is a new TPM
+        and is only added to the groups listed here. Other groups that the old record belonged to are not restored.
+      - A group name must only contain letters, digits, C(_), C(.) and C(-), and must start and end with a letter,
+        digit or C(_), because Vault does not route other names.
+      - The token needs C(read) on C(identity/tpmgroup/name/*), C(read) and C(update) on C(identity/tpmgroup/id/*),
+        and C(update) on C(sys/capabilities-self). The last one is part of the Vault default policy. The module
+        checks this before it enrolls anything.
+    type: list
+    elements: str
 extends_documentation_fragment:
   - hashicorp.vault.vault_auth.modules
 notes:
@@ -173,6 +202,19 @@ EXAMPLES = r'''
       env: production
       team: platform
   delegate_to: localhost
+
+- name: Enroll a host and add it to existing TPM groups (the groups must exist, and other members are kept)
+  hashicorp.vault.tpm_identity:
+    url: "https://vault.example.com:8200"
+    token: "{{ vault_token }}"
+    name: "{{ inventory_hostname }}"
+    ek_pem: "{{ lookup('ansible.builtin.file', 'ek/' ~ inventory_hostname ~ '.pem') }}"
+    member_of_groups:
+      - production-servers
+      - platform-team
+  delegate_to: localhost
+  # Vault replaces the whole member list of a group on every write, so hosts join one group one at a time.
+  throttle: 1
 
 - name: Update the name and metadata of an already registered TPM identity
   hashicorp.vault.tpm_identity:
@@ -274,6 +316,15 @@ replaced_disabled:
   returned: when a TPM identity was replaced
   type: bool
   sample: false
+groups_added:
+  description:
+    - The names of the TPM groups that the TPM identity was added to by this task.
+    - In check mode it holds the groups that it would be added to.
+    - If adding to a group fails, it holds the groups that were added before the failure.
+  returned: when O(member_of_groups) is given
+  type: list
+  elements: str
+  sample: ["production-servers"]
 msg:
   description: Human-readable result message.
   returned: always
@@ -397,19 +448,124 @@ def _check_metadata(module):
             module.fail_json(msg=f"metadata values must be strings, but {key!r} is {type(value).__name__}")
 
 
-def _enroll(module, client, tpm_id):
+def _group_names(module):
+    """The member_of_groups names without duplicates. Vault does not route a name it does not accept."""
+    names = list(dict.fromkeys(module.params.get("member_of_groups") or []))
+    for group in names:
+        if not _VALID_NAME_RE.fullmatch(group):
+            module.fail_json(
+                msg=(
+                    f"Invalid member_of_groups entry {group!r}: Vault accepts only letters, digits, '_', '.' and '-' in "
+                    "a TPM group name, and it must start and end with a letter, digit or '_'. Nothing was changed."
+                )
+            )
+    return names
+
+
+def _plan_groups(module, client, tpm_id, names):
+    """
+    Read the groups before anything is written, so that a missing group or a missing permission fails with nothing
+    changed. Returns the group records that the TPM is not a member of yet.
+
+    Vault would create a group that does not exist when it is written to by name, so the module checks first.
+    """
+    pending = []
+    for group in names:
+        record = client.tpm.read_tpm_group(group)
+        if not record:
+            module.fail_json(
+                msg=(
+                    f"TPM group {group!r} was not found, so nothing was changed. The module only adds hosts to "
+                    "existing groups. Create the group first."
+                )
+            )
+        if tpm_id not in (record.get("member_tpm_ids") or []):
+            pending.append(record)
+    if pending:
+        # The member list is read again by ID right before it is written, so both capabilities are needed.
+        required = [
+            (f"identity/tpmgroup/id/{record.get('id')}", capability)
+            for record in pending
+            for capability in ("read", "update")
+        ]
+        _check_permissions(module, client, required, "member_of_groups", "add a TPM identity to a TPM group", "changed")
+    return pending
+
+
+def _add_to_group(client, tpm_id, group):
+    """
+    Vault replaces the member list on every write, so the current list is read again right before it is written.
+    This keeps the window in which another run can lose a member as short as the module can make it. Vault has no
+    compare-and-set, so the list is read once more after the write, and a write that another request replaced is
+    reported instead of going unnoticed.
+    """
+    group_id = group.get("id")
+    current = client.tpm.read_tpm_group_by_id(group_id) or {}
+    members = list(current.get("member_tpm_ids") or [])
+    if tpm_id in members:
+        return
+    client.tpm.update_tpm_group(group_id, member_tpm_ids=members + [tpm_id])
+    written = client.tpm.read_tpm_group_by_id(group_id) or {}
+    if tpm_id not in (written.get("member_tpm_ids") or []):
+        raise RuntimeError("the member list was replaced by another request right after it was written")
+
+
+def _exit_present(module, client, pending, changed, msg, **outputs):
+    """
+    Add the TPM to the groups it is not a member of yet, then exit. Every successful end of state=present comes here,
+    so that a re-run also repairs the membership of a record that already exists.
+
+    ``outputs`` must come from ``_outputs()``, because the TPM ID is read from it.
+    """
+    tpm_id = outputs["tpm_id"]
+    added = []
+
+    def groups_added():
+        # Only returned when the task asked for groups, so that other results stay as they were.
+        return {"groups_added": list(added)} if module.params.get("member_of_groups") is not None else {}
+
+    for group in pending:
+        if not module.check_mode:
+            try:
+                _add_to_group(client, tpm_id, group)
+            except Exception as e:
+                done = ", ".join(added) if added else "none"
+                module.fail_json(
+                    msg=(
+                        f"TPM identity {module.params['name']!r} (TPM ID {tpm_id}) is registered in Vault, but adding it "
+                        f"to TPM group {group.get('name')!r} failed: {e}. Groups it was added to by this task: {done}. "
+                        "Run the task again to finish."
+                    ),
+                    **dict(outputs, changed=changed or bool(added), **groups_added()),
+                )
+        added.append(group.get("name"))
+
+    if added:
+        verb = "Would have added" if module.check_mode else "Added"
+        msg = f"{msg.rstrip('.')}. {verb} to TPM {'group' if len(added) == 1 else 'groups'}: {', '.join(added)}"
+        changed = True
+    module.exit_json(changed=changed, msg=msg, **outputs, **groups_added())
+
+
+def _enroll(module, client, tpm_id, pending):
     name = module.params["name"]
     metadata = module.params.get("metadata")
 
     if module.check_mode:
-        module.exit_json(
+        _exit_present(
+            module,
+            client,
+            pending,
             changed=True,
             msg=f"Would have enrolled TPM identity {name!r} if not in check mode.",
             **_outputs(tpm_id, {"name": name, "metadata": metadata}, registered=False),
         )
 
     response = _send(module, client, tpm_id, update_existing=False)
-    module.exit_json(
+    _exit_present(
+        module,
+        client,
+        pending,
         changed=True,
         msg=f"TPM identity {name!r} enrolled successfully",
         **_outputs(tpm_id, (response or {}).get("data") or {}, registered=True),
@@ -474,7 +630,7 @@ def _check_reenroll_permissions(module, client, old_id):
     _check_permissions(module, client, required, "force_reenroll", "replace a TPM identity", "deleted")
 
 
-def _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metadata, disabled, replaced, error):
+def _reenroll_outcome_after_failed_enroll(module, client, tpm_id, metadata, replaced, error, pending):
     """
     The enrollment failed after the delete. Read the new TPM ID again before saying whether the host is enrolled,
     because another run, or a request that timed out after Vault accepted it, may have enrolled it.
@@ -482,6 +638,8 @@ def _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metada
     ``replaced`` holds what the deleted record had, so that every outcome tells the playbook how to restore it.
     """
     name = module.params["name"]
+    old_id = replaced["replaced_tpm_id"]
+    disabled = replaced["replaced_disabled"]
     try:
         current = client.tpm.read_tpm_by_id(tpm_id)
     except Exception as read_error:
@@ -526,7 +684,10 @@ def _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metada
             **replaced,
         )
 
-    module.exit_json(
+    _exit_present(
+        module,
+        client,
+        pending,
         changed=True,
         msg=(
             f"TPM identity {name!r} is enrolled with the new endorsement key, replacing TPM ID {old_id}. "
@@ -537,7 +698,7 @@ def _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metada
     )
 
 
-def _reenroll(module, client, tpm_id, old):
+def _reenroll(module, client, tpm_id, old, pending):
     """
     Replace the record that holds the name with a record for the new EK: delete the old one by its ID, then enroll.
 
@@ -560,7 +721,10 @@ def _reenroll(module, client, tpm_id, old):
     _check_reenroll_permissions(module, client, old_id)
 
     if module.check_mode:
-        module.exit_json(
+        _exit_present(
+            module,
+            client,
+            pending,
             changed=True,
             msg=f"Would have replaced TPM identity {name!r} (TPM ID {old_id}) with a new endorsement key "
             "if not in check mode.",
@@ -572,12 +736,15 @@ def _reenroll(module, client, tpm_id, old):
     try:
         response = client.tpm.register_tpm(module.params["ek_pem"], name=name, metadata=metadata, disabled=disabled)
     except Exception as e:
-        _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metadata, disabled, replaced, e)
+        _reenroll_outcome_after_failed_enroll(module, client, tpm_id, metadata, replaced, e, pending)
 
     msg = f"TPM identity {name!r} re-enrolled successfully, replacing TPM ID {old_id}"
     if disabled:
         msg += ". The record is disabled, like the replaced one"
-    module.exit_json(
+    _exit_present(
+        module,
+        client,
+        pending,
         changed=True,
         msg=msg,
         **replaced,
@@ -595,8 +762,12 @@ def ensure_tpm_present(module: AnsibleModule, client) -> None:
         tpm_id = compute_tpm_id(module.params["ek_pem"])
     except (TypeError, ValueError) as e:
         module.fail_json(msg=f"Invalid ek_pem: {e}")
+    group_names = _group_names(module)
 
     client.tpm.check_vault_version()
+
+    # Read the groups before the first write, so that a missing group fails with nothing changed.
+    pending = _plan_groups(module, client, tpm_id, group_names)
 
     if module.params["force_reenroll"]:
         # Vault never changes the EK of a record, so replacing it takes a delete. That is only safe when the new
@@ -609,24 +780,27 @@ def ensure_tpm_present(module: AnsibleModule, client) -> None:
         else:
             old = client.tpm.read_tpm(name)
             if old:
-                _reenroll(module, client, tpm_id, old)
+                _reenroll(module, client, tpm_id, old, pending)
 
     if not update:
         # A plain create request. Vault rejects a registered EK or a name used by another TPM, and so does the module.
         # In check mode nothing is sent, so the same cases are read instead.
         if module.check_mode and _preview_create(module, client, tpm_id):
-            module.exit_json(
+            _exit_present(
+                module,
+                client,
+                pending,
                 changed=True,
                 msg=f"Would have updated TPM identity {name!r} if not in check mode.",
                 **_outputs(tpm_id, {"name": name, "metadata": metadata}),
             )
-        _enroll(module, client, tpm_id)
+        _enroll(module, client, tpm_id, pending)
 
     existing = client.tpm.read_tpm_by_id(tpm_id)
     if not existing:
         if module.check_mode and client.tpm.read_tpm(name):
             _fail_name_in_use(module, name)
-        _enroll(module, client, tpm_id)
+        _enroll(module, client, tpm_id, pending)
 
     if existing.get("name") != name:
         # A rename. Vault rejects a name that another TPM uses, so say which one before anything is sent.
@@ -636,14 +810,20 @@ def ensure_tpm_present(module: AnsibleModule, client) -> None:
 
     # Only the fields the user gave are compared, because Vault leaves the others as they are.
     if existing.get("name") == name and (metadata is None or (existing.get("metadata") or {}) == metadata):
-        module.exit_json(
+        _exit_present(
+            module,
+            client,
+            pending,
             changed=False,
             msg=f"TPM identity {name!r} is already up to date",
             **_outputs(tpm_id, existing),
         )
 
     if module.check_mode:
-        module.exit_json(
+        _exit_present(
+            module,
+            client,
+            pending,
             changed=True,
             msg=f"Would have updated TPM identity {name!r} if not in check mode.",
             **_outputs(
@@ -657,7 +837,10 @@ def ensure_tpm_present(module: AnsibleModule, client) -> None:
         )
 
     response = _send(module, client, tpm_id, update_existing=True)
-    module.exit_json(
+    _exit_present(
+        module,
+        client,
+        pending,
         changed=True,
         msg=f"TPM identity {name!r} updated successfully",
         **_outputs(tpm_id, (response or {}).get("data") or {}),
@@ -824,6 +1007,7 @@ def main():
             disable_first=dict(type="bool", default=True),
             ek_pem=dict(type="str"),
             metadata=dict(type="dict"),
+            member_of_groups=dict(type="list", elements="str"),
         )
     )
 

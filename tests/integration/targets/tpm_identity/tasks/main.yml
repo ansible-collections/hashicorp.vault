@@ -1469,6 +1469,267 @@
                   - absent_delete_only is changed
                   - not absent_delete_only.disabled
 
+        # ---------------------------------------------------------------------------------------------
+        # member_of_groups. Key A is enrolled first, so key B joining the same group must keep it (T-14).
+        # ---------------------------------------------------------------------------------------------
+        - name: Remove the records and groups left over from an earlier run
+          ansible.builtin.uri:
+            url: "{{ item }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+          loop:
+            - "{{ tpm_identity_api }}/id/{{ tpm_identity_id_a }}"
+            - "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            - "{{ tpm_identity_group_api }}/name/{{ tpm_identity_group_one }}"
+            - "{{ tpm_identity_group_api }}/name/{{ tpm_identity_group_two }}"
+
+        - name: Create the TPM groups
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_group_api }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              name: "{{ item }}"
+            status_code: [200, 204]
+          loop:
+            - "{{ tpm_identity_group_one }}"
+            - "{{ tpm_identity_group_two }}"
+
+        # Vault would create a group that does not exist, so the module has to refuse before it enrolls anything.
+        - name: Enroll with a group that does not exist
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            member_of_groups:
+              - "{{ tpm_identity_group_one }}"
+              - "{{ tpm_identity_group_missing }}"
+          register: groups_missing
+          ignore_errors: true
+
+        - name: Read key B and the missing group after the refused run
+          ansible.builtin.uri:
+            url: "{{ item.url }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [404]
+          loop:
+            - { url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}" }
+            - { url: "{{ tpm_identity_group_api }}/name/{{ tpm_identity_group_missing }}" }
+
+        - name: Assert nothing was enrolled and the group was not created
+          ansible.builtin.assert:
+            that:
+              - groups_missing is failed
+              - "'was not found' in groups_missing.msg"
+              - "'nothing was changed' in groups_missing.msg"
+
+        - name: Enroll key A into the first group
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            member_of_groups:
+              - "{{ tpm_identity_group_one }}"
+          register: groups_enroll_a
+
+        - name: Enroll key B into both groups
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            member_of_groups:
+              - "{{ tpm_identity_group_one }}"
+              - "{{ tpm_identity_group_two }}"
+          register: groups_enroll_b
+
+        - name: Read both groups
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_group_api }}/name/{{ item }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [200]
+          loop:
+            - "{{ tpm_identity_group_one }}"
+            - "{{ tpm_identity_group_two }}"
+          register: groups_read
+
+        - name: Assert the members were added and the first one stayed
+          ansible.builtin.assert:
+            that:
+              - groups_enroll_a is changed
+              - groups_enroll_b is changed
+              - groups_enroll_b.tpm_id == tpm_identity_id_b
+              - "'Added to TPM groups' in groups_enroll_b.msg"
+              - groups_enroll_b.groups_added == [tpm_identity_group_one, tpm_identity_group_two]
+              - groups_read.results[0].json.data.member_tpm_ids | sort == [tpm_identity_id_a, tpm_identity_id_b] | sort
+              - groups_read.results[1].json.data.member_tpm_ids == [tpm_identity_id_b]
+
+        - name: Run the same task again
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            update: true
+            member_of_groups:
+              - "{{ tpm_identity_group_one }}"
+              - "{{ tpm_identity_group_two }}"
+          register: groups_again
+
+        - name: Assert the re-run changed nothing
+          ansible.builtin.assert:
+            that:
+              - groups_again is not changed
+              - groups_again.groups_added == []
+              - "'already up to date' in groups_again.msg"
+
+        - name: Take key B out of the second group, leaving key A in it
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_group_api }}/name/{{ tpm_identity_group_two }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              member_tpm_ids:
+                - "{{ tpm_identity_id_a }}"
+            status_code: [200, 204]
+
+        - name: Add key B to the second group in check mode
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            update: true
+            member_of_groups:
+              - "{{ tpm_identity_group_two }}"
+          register: groups_check
+          check_mode: true
+
+        - name: Read the second group after the check mode run
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_group_api }}/name/{{ tpm_identity_group_two }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [200]
+          register: groups_after_check
+
+        - name: Assert check mode reported the change and wrote nothing
+          ansible.builtin.assert:
+            that:
+              - groups_check is changed
+              - "'Would have added to TPM group' in groups_check.msg"
+              - groups_check.groups_added == [tpm_identity_group_two]
+              - groups_after_check.json.data.member_tpm_ids == [tpm_identity_id_a]
+
+        - name: Repair the membership of the registered record
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            update: true
+            member_of_groups:
+              - "{{ tpm_identity_group_two }}"
+          register: groups_repair
+
+        - name: Read the second group after the repair
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_group_api }}/name/{{ tpm_identity_group_two }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [200]
+          register: groups_after_repair
+
+        - name: Remove key B, which also removes it from its groups
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            state: absent
+            member_of_groups:
+              - "{{ tpm_identity_group_two }}"
+          register: groups_absent
+
+        - name: Read the first group after the removal
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_group_api }}/name/{{ tpm_identity_group_one }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [200]
+          register: groups_after_absent
+
+        - name: Assert the repair worked and absent ignored the groups
+          ansible.builtin.assert:
+            that:
+              - groups_repair is changed
+              - "'already up to date' in groups_repair.msg"
+              - groups_after_repair.json.data.member_tpm_ids | sort == [tpm_identity_id_a, tpm_identity_id_b] | sort
+              - groups_absent is changed
+              - groups_after_absent.json.data.member_tpm_ids == [tpm_identity_id_a]
+
+        # A token that can update a group by ID but not read it. The module reads the member list again by ID right
+        # before it writes, so it has to refuse before it enrolls, or the host would be enrolled but not grouped.
+        - name: Create a policy that may not read groups by ID
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/sys/policies/acl/{{ tpm_identity_group_policy_name }}"
+            method: PUT
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              policy: |
+                path "identity/tpm" {
+                  capabilities = ["update"]
+                }
+                path "identity/tpm/*" {
+                  capabilities = ["read", "update"]
+                }
+                path "identity/tpmgroup/name/*" {
+                  capabilities = ["read"]
+                }
+                path "identity/tpmgroup/id/*" {
+                  capabilities = ["update"]
+                }
+            status_code: [200, 204]
+          register: groups_policy
+          ignore_errors: true
+
+        - name: Create a token with that policy and the default policy
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/auth/token/create"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              policies:
+                - "{{ tpm_identity_group_policy_name }}"
+              ttl: 15m
+            status_code: [200]
+            return_content: true
+          register: groups_token
+          no_log: true
+          when: groups_policy is succeeded
+
+        - name: Exercise a token that cannot read groups by ID
+          when: groups_policy is succeeded and groups_token is succeeded
+          block:
+            - name: Enroll key B into a group with that token
+              hashicorp.vault.tpm_identity:
+                token: "{{ groups_token.json.auth.client_token }}"
+                name: "{{ tpm_identity_absent_name }}"
+                ek_pem: "{{ tpm_identity_pem_b }}"
+                member_of_groups:
+                  - "{{ tpm_identity_group_one }}"
+              register: groups_no_read
+              ignore_errors: true
+              no_log: true
+
+            - name: Read key B after the refused run
+              ansible.builtin.uri:
+                url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+                method: GET
+                headers: "{{ tpm_headers }}"
+                status_code: [404]
+
+            - name: Assert the module refused before it enrolled anything
+              ansible.builtin.assert:
+                that:
+                  - groups_no_read is failed
+                  - "'needs the read capability on identity/tpmgroup/id/' in groups_no_read.msg"
+                  - "'nothing was changed' in groups_no_read.msg"
+
         - name: Present without ek_pem is rejected by the argument check
           hashicorp.vault.tpm_identity:
             name: "{{ tpm_identity_absent_name }}"
@@ -1501,7 +1762,11 @@
             status_code: [200, 204, 404]
           loop:
             - "{{ tpm_identity_group_api }}/name/{{ tpm_identity_absent_group }}"
+            - "{{ tpm_identity_group_api }}/name/{{ tpm_identity_group_one }}"
+            - "{{ tpm_identity_group_api }}/name/{{ tpm_identity_group_two }}"
+            - "{{ tpm_identity_group_api }}/name/{{ tpm_identity_group_missing }}"
             - "{{ vault_url | regex_replace('/+$', '') }}/v1/sys/policies/acl/{{ tpm_identity_absent_policy_name }}"
+            - "{{ vault_url | regex_replace('/+$', '') }}/v1/sys/policies/acl/{{ tpm_identity_group_policy_name }}"
           ignore_errors: true
 
         - name: Remove the child namespace

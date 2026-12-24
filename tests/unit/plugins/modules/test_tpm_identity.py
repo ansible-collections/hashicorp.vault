@@ -72,6 +72,7 @@ def mock_module():
         "update": False,
         "force_reenroll": False,
         "disable_first": True,
+        "member_of_groups": None,
         "metadata": None,
     }
     module.check_mode = False
@@ -86,7 +87,7 @@ def client():
     client.tpm.read_tpm_by_id.return_value = None
     client.tpm.read_tpm.return_value = None
     client.tpm.register_tpm.return_value = {"data": _record()}
-    client.tpm.get_capabilities.side_effect = lambda paths: {path: ["update", "delete"] for path in paths}
+    client.tpm.get_capabilities.side_effect = lambda paths: {path: ["read", "update", "delete"] for path in paths}
     return client
 
 
@@ -1585,3 +1586,400 @@ def test_absent_never_leaks_the_token(mock_module, client):
 
     assert not failed
     assert "test-token" not in repr(result)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# member_of_groups
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def _group(name="prod", members=None, group_id=None):
+    return {"id": group_id or f"id-{name}", "name": name, "member_tpm_ids": members if members is not None else []}
+
+
+def _groups(mock_module, client, *groups, names=None):
+    """Set up member_of_groups. Both reads of a group (by name before, by ID right before the write) return it."""
+    mock_module.params["member_of_groups"] = names or [g["name"] for g in groups]
+    by_name = {g["name"]: g for g in groups}
+    by_id = {g["id"]: g for g in groups}
+    client.tpm.read_tpm_group.side_effect = lambda name: by_name.get(name)
+    client.tpm.read_tpm_group_by_id.side_effect = lambda group_id: by_id.get(group_id)
+
+    def write(group_id, member_tpm_ids):
+        by_id[group_id]["member_tpm_ids"] = list(member_tpm_ids)
+
+    # Like Vault, a write replaces the member list, so that the module can read its own write back.
+    client.tpm.update_tpm_group.side_effect = write
+
+
+def test_groups_are_not_touched_without_member_of_groups(mock_module, client):
+    for value in (None, []):
+        mock_module.params["member_of_groups"] = value
+        result, failed = _run(mock_module, client)
+        assert not failed
+
+    client.tpm.read_tpm_group.assert_not_called()
+    client.tpm.update_tpm_group.assert_not_called()
+
+
+def test_enroll_adds_the_tpm_to_the_group_and_keeps_the_members(mock_module, client):
+    _groups(mock_module, client, _group("prod", ["sha256-other"]))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.update_tpm_group.assert_called_once_with("id-prod", member_tpm_ids=["sha256-other", EK_ID])
+    names = _call_names(client)
+    assert names.index("register_tpm") < names.index("update_tpm_group")
+    assert result["changed"] is True
+    assert result["msg"] == "TPM identity 'host-1' enrolled successfully. Added to TPM group: prod"
+    assert result["tpm_id"] == EK_ID
+
+
+def test_enroll_adds_the_tpm_to_every_group_once(mock_module, client):
+    _groups(mock_module, client, _group("prod"), _group("platform"), names=["prod", "platform", "prod"])
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert client.tpm.update_tpm_group.call_count == 2
+    client.tpm.update_tpm_group.assert_any_call("id-prod", member_tpm_ids=[EK_ID])
+    client.tpm.update_tpm_group.assert_any_call("id-platform", member_tpm_ids=[EK_ID])
+    assert result["msg"].endswith("Added to TPM groups: prod, platform")
+
+
+def test_a_tpm_that_is_already_a_member_is_not_written(mock_module, client):
+    mock_module.params["update"] = True
+    client.tpm.read_tpm_by_id.return_value = _record()
+    _groups(mock_module, client, _group("prod", [EK_ID]))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["changed"] is False
+    assert result["msg"] == "TPM identity 'host-1' is already up to date"
+    client.tpm.update_tpm_group.assert_not_called()
+    client.tpm.read_tpm_group_by_id.assert_not_called()
+    client.tpm.get_capabilities.assert_not_called()
+
+
+def test_a_registered_tpm_is_added_to_a_group_on_a_re_run(mock_module, client):
+    mock_module.params["update"] = True
+    client.tpm.read_tpm_by_id.return_value = _record()
+    _groups(mock_module, client, _group("prod", ["sha256-other"]))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    _no_writes(client)
+    client.tpm.update_tpm_group.assert_called_once_with("id-prod", member_tpm_ids=["sha256-other", EK_ID])
+    assert result["changed"] is True
+    assert result["msg"] == "TPM identity 'host-1' is already up to date. Added to TPM group: prod"
+
+
+def test_update_and_group_are_both_applied(mock_module, client):
+    mock_module.params.update(update=True, metadata={"env": "prod"})
+    client.tpm.read_tpm_by_id.return_value = _record(metadata={"env": "old"})
+    client.tpm.register_tpm.return_value = {"data": _record(metadata={"env": "prod"})}
+    _groups(mock_module, client, _group("prod"))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["msg"] == "TPM identity 'host-1' updated successfully. Added to TPM group: prod"
+    client.tpm.update_tpm_group.assert_called_once_with("id-prod", member_tpm_ids=[EK_ID])
+
+
+def test_force_reenroll_adds_the_new_tpm_to_the_group(mock_module, client):
+    mock_module.params["force_reenroll"] = True
+    client.tpm.read_tpm.return_value = _record(tpm_id="sha256-old")
+    _groups(mock_module, client, _group("prod", ["sha256-other"]))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.delete_tpm.assert_called_once_with("sha256-old")
+    names = _call_names(client)
+    assert names.index("delete_tpm") < names.index("register_tpm") < names.index("update_tpm_group")
+    client.tpm.update_tpm_group.assert_called_once_with("id-prod", member_tpm_ids=["sha256-other", EK_ID])
+    assert result["replaced_tpm_id"] == "sha256-old"
+    assert result["msg"].endswith("Added to TPM group: prod")
+
+
+def test_a_missing_group_fails_before_anything_is_written(mock_module, client):
+    mock_module.params["force_reenroll"] = True
+    client.tpm.read_tpm.return_value = _record(tpm_id="sha256-old")
+    _groups(mock_module, client, _group("prod"), names=["prod", "missing"])
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"] == (
+        "TPM group 'missing' was not found, so nothing was changed. The module only adds hosts to existing groups. "
+        "Create the group first."
+    )
+    _no_writes(client)
+    client.tpm.update_tpm_group.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["prod servers", "prod/eu", "-prod", "prod-", "prod\n", ""])
+def test_a_group_name_vault_does_not_route_fails_locally(mock_module, client, name):
+    mock_module.params["member_of_groups"] = [name]
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"].startswith(f"Invalid member_of_groups entry {name!r}:")
+    assert result["msg"].endswith("Nothing was changed.")
+    client.tpm.check_vault_version.assert_not_called()
+    client.tpm.read_tpm_group.assert_not_called()
+    _no_writes(client)
+
+
+@pytest.mark.parametrize("granted, needed", [(["read"], "update"), (["update"], "read"), ([], "read")])
+def test_a_missing_capability_on_a_group_fails_before_anything_is_written(mock_module, client, granted, needed):
+    # The member list is read again by ID right before it is written, so read is needed as well as update.
+    _groups(mock_module, client, _group("prod"))
+    client.tpm.get_capabilities.side_effect = None
+    client.tpm.get_capabilities.return_value = {"identity/tpmgroup/id/id-prod": granted}
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    client.tpm.get_capabilities.assert_called_once_with(["identity/tpmgroup/id/id-prod"])
+    assert result["msg"] == (
+        f"The token needs the {needed} capability on identity/tpmgroup/id/id-prod to add a TPM identity to a TPM group, "
+        "so nothing was changed."
+    )
+    _no_writes(client)
+    client.tpm.update_tpm_group.assert_not_called()
+
+
+def test_a_failed_group_write_after_the_enrollment_says_the_host_is_enrolled(mock_module, client):
+    _groups(mock_module, client, _group("prod"))
+    client.tpm.update_tpm_group.side_effect = VaultApiError("boom", 500, [])
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    client.tpm.register_tpm.assert_called_once()
+    assert result["changed"] is True
+    assert result["tpm_id"] == EK_ID
+    assert result["registered"] is True
+    assert result["msg"].startswith(
+        f"TPM identity 'host-1' (TPM ID {EK_ID}) is registered in Vault, but adding it to TPM group 'prod' failed: "
+    )
+    assert "boom" in result["msg"]
+    assert "Groups it was added to by this task: none" in result["msg"]
+
+
+def test_a_failed_second_group_write_names_the_first_group(mock_module, client):
+    _groups(mock_module, client, _group("prod"), _group("platform"))
+    write = client.tpm.update_tpm_group.side_effect
+
+    def write_or_fail(group_id, member_tpm_ids):
+        if group_id == "id-platform":
+            raise VaultApiError("boom", 500, [])
+        write(group_id, member_tpm_ids)
+
+    client.tpm.update_tpm_group.side_effect = write_or_fail
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "TPM group 'platform' failed" in result["msg"]
+    assert "Groups it was added to by this task: prod" in result["msg"]
+    assert result["changed"] is True
+
+
+def test_a_failed_group_write_on_a_re_run_reports_no_change(mock_module, client):
+    mock_module.params["update"] = True
+    client.tpm.read_tpm_by_id.return_value = _record()
+    _groups(mock_module, client, _group("prod"))
+    client.tpm.update_tpm_group.side_effect = VaultApiError("boom", 500, [])
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["changed"] is False
+    _no_writes(client)
+
+
+def test_the_member_list_is_read_again_right_before_the_write(mock_module, client):
+    # Another host joined the group after the first read, so its member must be kept.
+    _groups(mock_module, client, _group("prod", []))
+    after_write = _group("prod", ["sha256-joined-meanwhile", EK_ID])
+    client.tpm.read_tpm_group_by_id.side_effect = [_group("prod", ["sha256-joined-meanwhile"]), after_write]
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.update_tpm_group.assert_called_once_with("id-prod", member_tpm_ids=["sha256-joined-meanwhile", EK_ID])
+
+
+def test_no_group_write_when_the_tpm_joined_meanwhile(mock_module, client):
+    _groups(mock_module, client, _group("prod", []))
+    client.tpm.read_tpm_group_by_id.side_effect = None
+    client.tpm.read_tpm_group_by_id.return_value = _group("prod", [EK_ID])
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.update_tpm_group.assert_not_called()
+
+
+def test_check_mode_reads_the_groups_and_writes_nothing(mock_module, client):
+    mock_module.check_mode = True
+    _groups(mock_module, client, _group("prod"), _group("platform", [EK_ID]))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    _no_writes(client)
+    client.tpm.update_tpm_group.assert_not_called()
+    client.tpm.read_tpm_group_by_id.assert_not_called()
+    assert result["changed"] is True
+    assert result["registered"] is False
+    assert (
+        result["msg"]
+        == "Would have enrolled TPM identity 'host-1' if not in check mode. Would have added to TPM group: prod"
+    )
+
+
+def test_check_mode_with_a_registered_tpm_reports_the_missing_membership(mock_module, client):
+    mock_module.params["update"] = True
+    mock_module.check_mode = True
+    client.tpm.read_tpm_by_id.return_value = _record()
+    _groups(mock_module, client, _group("prod"))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.update_tpm_group.assert_not_called()
+    assert result["changed"] is True
+    assert result["msg"] == "TPM identity 'host-1' is already up to date. Would have added to TPM group: prod"
+
+
+def test_check_mode_with_a_missing_group_fails(mock_module, client):
+    mock_module.check_mode = True
+    _groups(mock_module, client, names=["missing"])
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "TPM group 'missing' was not found" in result["msg"]
+
+
+def test_absent_ignores_member_of_groups(mock_module, client):
+    _absent(mock_module, client, member_of_groups=["prod"])
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.read_tpm_group.assert_not_called()
+    client.tpm.update_tpm_group.assert_not_called()
+
+
+def test_a_write_that_another_request_replaced_is_reported(mock_module, client):
+    # Vault has no compare-and-set, so the module reads the group after the write and checks that it is a member.
+    _groups(mock_module, client, _group("prod", ["sha256-other"]))
+    client.tpm.read_tpm_group_by_id.side_effect = [
+        _group("prod", ["sha256-other"]),
+        _group("prod", ["sha256-other", "sha256-someone-else"]),
+    ]
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "adding it to TPM group 'prod' failed: the member list was replaced by another request" in result["msg"]
+    assert "Run the task again to finish." in result["msg"]
+    assert result["changed"] is True
+    assert result["groups_added"] == []
+
+
+def test_groups_added_lists_the_groups_the_task_added_to(mock_module, client):
+    _groups(mock_module, client, _group("prod"), _group("platform", [EK_ID]), _group("edge"))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["groups_added"] == ["prod", "edge"]
+
+
+def test_groups_added_is_an_empty_list_when_the_tpm_is_a_member_everywhere(mock_module, client):
+    mock_module.params["update"] = True
+    client.tpm.read_tpm_by_id.return_value = _record()
+    _groups(mock_module, client, _group("prod", [EK_ID]))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["changed"] is False
+    assert result["groups_added"] == []
+
+
+def test_groups_added_holds_the_groups_that_would_be_added_in_check_mode(mock_module, client):
+    mock_module.check_mode = True
+    _groups(mock_module, client, _group("prod"))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["groups_added"] == ["prod"]
+
+
+def test_groups_added_names_the_groups_added_before_a_failure(mock_module, client):
+    _groups(mock_module, client, _group("prod"), _group("platform"))
+    write = client.tpm.update_tpm_group.side_effect
+
+    def write_or_fail(group_id, member_tpm_ids):
+        if group_id == "id-platform":
+            raise VaultApiError("boom", 500, [])
+        write(group_id, member_tpm_ids)
+
+    client.tpm.update_tpm_group.side_effect = write_or_fail
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["groups_added"] == ["prod"]
+
+
+def test_groups_added_is_not_returned_without_member_of_groups(mock_module, client):
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert "groups_added" not in result
+
+
+def test_a_rename_with_update_adds_the_tpm_to_the_group(mock_module, client):
+    mock_module.params["update"] = True
+    client.tpm.read_tpm_by_id.return_value = _record(name="old-name")
+    client.tpm.register_tpm.return_value = {"data": _record(name="host-1")}
+    _groups(mock_module, client, _group("prod", ["sha256-other"]))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["msg"] == "TPM identity 'host-1' updated successfully. Added to TPM group: prod"
+    names = _call_names(client)
+    assert names.index("register_tpm") < names.index("update_tpm_group")
+    client.tpm.update_tpm_group.assert_called_once_with("id-prod", member_tpm_ids=["sha256-other", EK_ID])
+
+
+def test_a_group_deleted_between_the_plan_and_the_write_is_reported_and_not_recreated(mock_module, client):
+    # The write goes by group ID, so a group that is gone is an error from Vault and is not created again.
+    _groups(mock_module, client, _group("prod"))
+    client.tpm.read_tpm_group_by_id.side_effect = None
+    client.tpm.read_tpm_group_by_id.return_value = None
+    client.tpm.update_tpm_group.side_effect = VaultApiError("TPMGroup not found for given ID", 400, [])
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    client.tpm.register_tpm.assert_called_once()
+    client.tpm.update_tpm_group.assert_called_once_with("id-prod", member_tpm_ids=[EK_ID])
+    client.tpm.create_tpm_group.assert_not_called()
+    assert "is registered in Vault, but adding it to TPM group 'prod' failed" in result["msg"]
+    assert "TPMGroup not found for given ID" in result["msg"]
+    assert result["changed"] is True
